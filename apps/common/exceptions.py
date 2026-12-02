@@ -40,7 +40,8 @@ def api_exception_handler(exc, context):
         code, details = "throttled", {}
     else:
         codes = exc.get_codes()
-        code, details = (codes if isinstance(codes, str) else "error"), {}
+        code = codes if isinstance(codes, str) else "error"
+        details = getattr(exc, "extra_details", {})
 
     headers = {}
     if getattr(exc, "auth_header", None):
