@@ -23,6 +23,10 @@ class AuditAction(models.TextChoices):
     ROLE_ASSIGNED = "role.assigned", "Role given"
     ROLE_UNASSIGNED = "role.unassigned", "Role taken away"
     ROLE_PERMISSION_AUTO_REMOVED = "role.permission_auto_removed", "Permission removed automatically"
+    SCRUB_JOB_STARTED = "scrub.job_started", "Scrub job started"
+    SCRUB_JOB_CANCELLED = "scrub.job_cancelled", "Scrub job cancelled"
+    SCRUB_RESULT_DOWNLOADED = "scrub.result_downloaded", "Scrub result downloaded"
+    BLA_BANK_EXPORTED = "bla.bank_exported", "Data Bank exported"
     # Section 10 actions: no longer written, kept so old history rows stay valid and readable.
     PERMISSION_GRANTED = "permission.granted", "Feature given"
     PERMISSION_REVOKED = "permission.revoked", "Feature taken away"

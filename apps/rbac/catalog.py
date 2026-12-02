@@ -29,6 +29,7 @@ class Category:
     AUDIT = "audit"
     FEATURE = "feature"
     SCRUB = "scrub"
+    BLA = "bla"
 
     choices = [
         (USERS, "Users"),
@@ -37,6 +38,7 @@ class Category:
         (AUDIT, "Audit"),
         (FEATURE, "Scrub features"),
         (SCRUB, "Scrub jobs"),
+        (BLA, "BLA Data Bank"),
     ]
 
 
@@ -102,6 +104,15 @@ CATALOG: tuple[PermissionDef, ...] = (
        Category.SCRUB, default=[BH, EMP], allowed=[BH, EMP]),
     _p("scrub.jobs.download", "Download results", "Download scrub result files.",
        Category.SCRUB, default=[BH, EMP], allowed=[BH, EMP]),
+    # ---- BLA Data Bank (plan 03)
+    _p("bla.bank.view", "View Data Bank",
+       "See the BLA Data Bank: numbers your branch checked, with the latest status.",
+       Category.BLA, default=[BH], allowed=[BH, EMP]),
+    _p("bla.bank.download", "Download Data Bank", "Download the BLA Data Bank as a CSV file.",
+       Category.BLA, allowed=[BH, EMP]),
+    _p("bla.usage.view", "See API cost numbers",
+       "See \"from database vs from API\" counts on jobs and the BLA API usage page.",
+       Category.BLA, allowed=[BH]),
 )
 
 BY_CODE: dict[str, PermissionDef] = {p.code: p for p in CATALOG}
