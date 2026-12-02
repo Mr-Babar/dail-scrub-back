@@ -50,4 +50,6 @@ class EndpointCoverageTests(SimpleTestCase):
                 continue
             if RBACPermission not in getattr(cls, "permission_classes", []):
                 public.add(cls.__name__)
-        self.assertEqual(public, {"HealthView", "LoginView", "RefreshView", "LogoutView"})
+        # DownloadView: one-time download links (plan 03) - the random single-use token is the
+        # permission, and the owner's access is checked again when the link is opened.
+        self.assertEqual(public, {"HealthView", "LoginView", "RefreshView", "LogoutView", "DownloadView"})
