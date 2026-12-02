@@ -44,6 +44,8 @@ INSTALLED_APPS = [
     "apps.common",
     "apps.branches",
     "apps.accounts",
+    "apps.audit",
+    "apps.rbac",
 ]
 
 MIDDLEWARE = [
@@ -129,13 +131,17 @@ AUTH_PASSWORD_VALIDATORS = [
 # Account lockout policy (see apps/accounts/services.py)
 AUTH_MAX_FAILED_LOGINS = env.int("AUTH_MAX_FAILED_LOGINS", default=5)
 AUTH_LOCKOUT_MINUTES = env.int("AUTH_LOCKOUT_MINUTES", default=15)
+# Seconds a just-rotated refresh token may be sent again (two tabs / reload mid-refresh)
+# without being treated as theft. 0 = off. Needs a shared cache (Redis) with several workers.
+REFRESH_REUSE_GRACE_SECONDS = env.int("REFRESH_REUSE_GRACE_SECONDS", default=20)
 
 # --------------------------------------------------------------------------
 # Django REST framework
 # --------------------------------------------------------------------------
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": ["apps.accounts.authentication.BranchAwareJWTAuthentication"],
-    "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
+    # RBAC is the default: every endpoint must declare `required_permissions`
+    "DEFAULT_PERMISSION_CLASSES": ["apps.rbac.drf.RBACPermission"],
     "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"],
     "DEFAULT_PARSER_CLASSES": ["rest_framework.parsers.JSONParser"],
     "DEFAULT_PAGINATION_CLASS": "apps.common.pagination.StandardPagination",
@@ -165,6 +171,10 @@ SPECTACULAR_SETTINGS = {
     "DESCRIPTION": "Branch based management API",
     "VERSION": "1.0.0",
     "SERVE_INCLUDE_SCHEMA": False,
+    "ENUM_NAME_OVERRIDES": {
+        "PositionEnum": "apps.accounts.models.Position.choices",
+        "RolePositionEnum": [("branch_head", "Branch Head"), ("employee", "Employee")],
+    },
 }
 
 SIMPLE_JWT = {

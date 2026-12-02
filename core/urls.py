@@ -8,6 +8,8 @@ api_v1 = [
     path("health/", HealthView.as_view(), name="health"),
     path("", include("apps.accounts.urls")),
     path("", include("apps.branches.urls")),
+    path("", include("apps.rbac.urls")),
+    path("", include("apps.audit.urls")),
 ]
 
 urlpatterns = [
