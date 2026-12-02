@@ -2,7 +2,7 @@ from django.db import IntegrityError, transaction
 from django.db.models import ProtectedError
 from django.test import TestCase
 
-from apps.accounts.models import Role, User
+from apps.accounts.models import Position, User
 
 from .factories import make_branch, make_user
 
@@ -15,19 +15,26 @@ class UserConstraintTests(TestCase):
 
     def test_company_admin_cannot_have_branch(self):
         with self.assertRaises(IntegrityError), transaction.atomic():
-            make_user("a@x.com", role=Role.COMPANY_ADMIN, branch=self.branch)
+            make_user("a@x.com", position=Position.COMPANY_ADMIN, branch=self.branch)
 
     def test_branch_head_requires_branch(self):
         with self.assertRaises(IntegrityError), transaction.atomic():
-            make_user("h@x.com", role=Role.BRANCH_HEAD, branch=None)
+            make_user("h@x.com", position=Position.BRANCH_HEAD, branch=None)
 
     def test_employee_requires_branch(self):
         with self.assertRaises(IntegrityError), transaction.atomic():
-            make_user("e@x.com", role=Role.EMPLOYEE, branch=None)
+            make_user("e@x.com", position=Position.EMPLOYEE, branch=None)
 
-    def test_invalid_role_rejected(self):
+    def test_invalid_position_rejected(self):
+        user = make_user("e@x.com", branch=self.branch, standard_role=False)
         with self.assertRaises(IntegrityError), transaction.atomic():
-            User.objects.filter(pk=make_user("e@x.com", branch=self.branch).pk).update(role="king")
+            User.objects.filter(pk=user.pk).update(position="king")
+
+    def test_position_change_blocked_while_roles_do_not_fit(self):
+        """DB trigger: the service must remove misfit roles first (rule 9)."""
+        user = make_user("e@x.com", branch=self.branch)  # holds "Employee — Standard"
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            User.objects.filter(pk=user.pk).update(position=Position.BRANCH_HEAD)
 
     def test_email_is_lowercased_and_unique(self):
         user = make_user("Mixed@Case.COM", branch=self.branch)

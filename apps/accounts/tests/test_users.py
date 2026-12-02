@@ -3,7 +3,7 @@ from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from rest_framework.test import APITestCase
 
-from apps.accounts.models import Role, User
+from apps.accounts.models import Position, User
 
 from .factories import PASSWORD, make_branch, make_user
 
@@ -16,11 +16,11 @@ class UserApiTestBase(APITestCase):
         self.lahore = make_branch("Lahore")
         self.karachi = make_branch("Karachi")
         self.superuser = User.objects.create_superuser(email="root@x.com", password=PASSWORD)
-        self.admin = make_user("admin@x.com", role=Role.COMPANY_ADMIN)
-        self.head_lhr = make_user("head.lhr@x.com", role=Role.BRANCH_HEAD, branch=self.lahore)
-        self.head2_lhr = make_user("head2.lhr@x.com", role=Role.BRANCH_HEAD, branch=self.lahore)
+        self.admin = make_user("admin@x.com", position=Position.COMPANY_ADMIN)
+        self.head_lhr = make_user("head.lhr@x.com", position=Position.BRANCH_HEAD, branch=self.lahore)
+        self.head2_lhr = make_user("head2.lhr@x.com", position=Position.BRANCH_HEAD, branch=self.lahore)
         self.emp_lhr = make_user("emp.lhr@x.com", branch=self.lahore)
-        self.head_khi = make_user("head.khi@x.com", role=Role.BRANCH_HEAD, branch=self.karachi)
+        self.head_khi = make_user("head.khi@x.com", position=Position.BRANCH_HEAD, branch=self.karachi)
         self.emp_khi = make_user("emp.khi@x.com", branch=self.karachi)
 
     def as_user(self, user):
@@ -73,10 +73,10 @@ class BranchIsolationTests(UserApiTestBase):
         with CaptureQueriesContext(connection) as ctx:
             res = self.client.get(URL, {"page_size": 100})
         self.assertEqual(res.status_code, 200)
-        # count query + page query, nothing per row (force_authenticate skips the auth
-        # query; SAVEPOINTs come from ATOMIC_REQUESTS and are not data queries)
+        # count + page + ONE query for all role chips, nothing per row (force_authenticate skips
+        # the auth query; SAVEPOINTs come from ATOMIC_REQUESTS and are not data queries)
         data_queries = [q for q in ctx.captured_queries if "SAVEPOINT" not in q["sql"]]
-        self.assertEqual(len(data_queries), 2, [q["sql"] for q in data_queries])
+        self.assertEqual(len(data_queries), 3, [q["sql"] for q in data_queries])
 
 
 class CreateUserTests(UserApiTestBase):
@@ -84,7 +84,7 @@ class CreateUserTests(UserApiTestBase):
         data = {
             "name": "New Person",
             "email": "new@x.com",
-            "role": Role.EMPLOYEE,
+            "position": Position.EMPLOYEE,
             "password": "Very-Str0ng-Password!",
         }
         data.update(extra)
@@ -105,15 +105,15 @@ class CreateUserTests(UserApiTestBase):
 
     def test_branch_head_cannot_create_branch_head_or_admin(self):
         self.as_user(self.head_lhr)
-        for role in (Role.BRANCH_HEAD, Role.COMPANY_ADMIN):
-            res = self.client.post(URL, self.payload(role=role), format="json")
+        for role in (Position.BRANCH_HEAD, Position.COMPANY_ADMIN):
+            res = self.client.post(URL, self.payload(position=role), format="json")
             self.assertEqual(res.status_code, 400)
-            self.assertIn("role", res.data["error"]["details"])
+            self.assertIn("position", res.data["error"]["details"])
 
     def test_company_admin_creates_branch_head(self):
         self.as_user(self.admin)
         res = self.client.post(
-            URL, self.payload(role=Role.BRANCH_HEAD, branch=str(self.karachi.pk)), format="json"
+            URL, self.payload(position=Position.BRANCH_HEAD, branch=str(self.karachi.pk)), format="json"
         )
         self.assertEqual(res.status_code, 201, res.data)
 
@@ -125,12 +125,12 @@ class CreateUserTests(UserApiTestBase):
 
     def test_company_admin_cannot_create_company_admin(self):
         self.as_user(self.admin)
-        res = self.client.post(URL, self.payload(role=Role.COMPANY_ADMIN), format="json")
+        res = self.client.post(URL, self.payload(position=Position.COMPANY_ADMIN), format="json")
         self.assertEqual(res.status_code, 400)
 
     def test_superuser_can_create_company_admin(self):
         self.as_user(self.superuser)
-        res = self.client.post(URL, self.payload(role=Role.COMPANY_ADMIN), format="json")
+        res = self.client.post(URL, self.payload(position=Position.COMPANY_ADMIN), format="json")
         self.assertEqual(res.status_code, 201, res.data)
         self.assertIsNone(res.data["branch"])
 
@@ -165,7 +165,7 @@ class UpdateAndDeactivateTests(UserApiTestBase):
 
     def test_branch_head_cannot_change_role(self):
         self.as_user(self.head_lhr)
-        res = self.client.patch(f"{URL}{self.emp_lhr.pk}/", {"role": Role.BRANCH_HEAD}, format="json")
+        res = self.client.patch(f"{URL}{self.emp_lhr.pk}/", {"position": Position.BRANCH_HEAD}, format="json")
         self.assertEqual(res.status_code, 400)
 
     def test_branch_head_cannot_edit_another_branch_head(self):
@@ -184,12 +184,12 @@ class UpdateAndDeactivateTests(UserApiTestBase):
         self.as_user(self.admin)
         res = self.client.patch(
             f"{URL}{self.emp_lhr.pk}/",
-            {"branch": str(self.karachi.pk), "role": Role.BRANCH_HEAD},
+            {"branch": str(self.karachi.pk), "position": Position.BRANCH_HEAD},
             format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["branch"]["id"], str(self.karachi.pk))
-        self.assertEqual(res.data["role"], Role.BRANCH_HEAD)
+        self.assertEqual(res.data["position"], Position.BRANCH_HEAD)
 
     def test_cannot_deactivate_yourself(self):
         self.as_user(self.superuser)

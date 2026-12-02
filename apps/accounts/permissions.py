@@ -1,25 +1,8 @@
-from rest_framework.permissions import SAFE_METHODS, BasePermission
-
-from .policies import can_manage_users
-
-
-class IsCompanyAdminOrReadOnly(BasePermission):
-    """Everyone logged in may read (the queryset already hides other branches);
-    only Company Admin / super user may write."""
-
-    def has_permission(self, request, view):
-        user = request.user
-        if not (user and user.is_authenticated):
-            return False
-        return request.method in SAFE_METHODS or user.can_access_all_branches
-
-
-class CanManageUsers(BasePermission):
-    """Company Admin and Branch Head only. Employees get 403 on /users/."""
-
-    def has_permission(self, request, view):
-        user = request.user
-        return bool(user and user.is_authenticated and can_manage_users(user))
+"""
+Access rules for the whole API live in apps/rbac (permission codes).
+Only the CSRF guard for the cookie based auth endpoints stays here.
+"""
+from rest_framework.permissions import BasePermission
 
 
 class HasXRequestedWith(BasePermission):

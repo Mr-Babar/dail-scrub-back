@@ -3,7 +3,8 @@ from django.core.cache import cache
 from django.test import override_settings
 from rest_framework.test import APITestCase
 
-from apps.accounts.models import Role, User
+from apps.accounts.models import Position, User
+from apps.rbac.models import UserRole
 
 from .factories import PASSWORD, make_branch, make_user
 
@@ -67,6 +68,7 @@ class AuthFlowTests(APITestCase):
         self.login()
         self.assertEqual(self.client.post("/api/v1/auth/refresh/").status_code, 403)
 
+    @override_settings(REFRESH_REUSE_GRACE_SECONDS=0)  # no grace: pure theft detection
     def test_refresh_rotates_and_old_token_reuse_revokes_everything(self):
         self.login()
         old = self.client.cookies[COOKIE].value
@@ -79,6 +81,50 @@ class AuthFlowTests(APITestCase):
         self.client.cookies[COOKIE] = old
         self.assertEqual(self.client.post("/api/v1/auth/refresh/", **XHR).status_code, 401)
         self.client.cookies[COOKIE] = new
+        self.assertEqual(self.client.post("/api/v1/auth/refresh/", **XHR).status_code, 401)
+
+    def _rotate(self):
+        """Login, then one normal refresh. Returns (old token, its replacement)."""
+        self.login()
+        old = self.client.cookies[COOKIE].value
+        new = self.client.post("/api/v1/auth/refresh/", **XHR).cookies[COOKIE].value
+        return old, new
+
+    def test_grace_two_tabs_same_token_keeps_everyone_logged_in(self):
+        old, new = self._rotate()
+        self.client.cookies[COOKIE] = old  # the second tab sent the old cookie a moment later
+        res = self.client.post("/api/v1/auth/refresh/", **XHR)
+        self.assertEqual(res.status_code, 200)
+        self.client.cookies[COOKIE] = new  # the first tab's session is NOT revoked
+        self.assertEqual(self.client.post("/api/v1/auth/refresh/", **XHR).status_code, 200)
+
+    def test_grace_follows_later_rotations(self):
+        old, new = self._rotate()
+        self.client.cookies[COOKIE] = new
+        self.client.post("/api/v1/auth/refresh/", **XHR)  # the other tab refreshed again
+        self.client.cookies[COOKIE] = old
+        self.assertEqual(self.client.post("/api/v1/auth/refresh/", **XHR).status_code, 200)
+
+    def test_no_grace_after_logout(self):
+        old, new = self._rotate()
+        self.client.cookies[COOKIE] = new
+        self.client.post("/api/v1/auth/logout/", **XHR)
+        self.client.cookies[COOKIE] = old
+        self.assertEqual(self.client.post("/api/v1/auth/refresh/", **XHR).status_code, 401)
+
+    def test_no_grace_after_password_change(self):
+        old, _ = self._rotate()
+        # revoke every session, exactly what a password change does
+        from apps.accounts.services import revoke_all_tokens
+
+        revoke_all_tokens(self.user)
+        self.client.cookies[COOKIE] = old
+        self.assertEqual(self.client.post("/api/v1/auth/refresh/", **XHR).status_code, 401)
+
+    def test_no_grace_for_deactivated_user(self):
+        old, _ = self._rotate()
+        User.objects.filter(pk=self.user.pk).update(is_deactivated=True)
+        self.client.cookies[COOKIE] = old
         self.assertEqual(self.client.post("/api/v1/auth/refresh/", **XHR).status_code, 401)
 
     def test_logout_blacklists_refresh(self):
@@ -129,11 +175,11 @@ class RoleOnTokenTests(APITestCase):
         """Permissions come from the DB, not the token."""
         cache.clear()
         branch = make_branch()
-        head = make_user("head@x.com", role=Role.BRANCH_HEAD, branch=branch)
+        head = make_user("head@x.com", position=Position.BRANCH_HEAD, branch=branch)
         access = self.client.post(
             "/api/v1/auth/login/", {"email": "head@x.com", "password": PASSWORD}, format="json"
         ).data["access"]
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {access}")
         self.assertEqual(self.client.get("/api/v1/users/").status_code, 200)
-        User.objects.filter(pk=head.pk).update(role=Role.EMPLOYEE)
+        UserRole.objects.filter(user=head).delete()  # loses his only role
         self.assertEqual(self.client.get("/api/v1/users/").status_code, 403)

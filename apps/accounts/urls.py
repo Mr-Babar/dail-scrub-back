@@ -1,9 +1,9 @@
 from django.urls import path
-from rest_framework.routers import DefaultRouter
+from rest_framework.routers import SimpleRouter
 
 from .views import ChangePasswordView, LoginView, LogoutView, MeView, RefreshView, UserViewSet
 
-router = DefaultRouter()
+router = SimpleRouter()  # no browsable API root, no .json suffix routes
 router.register("users", UserViewSet, basename="user")
 
 urlpatterns = [

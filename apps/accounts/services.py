@@ -6,6 +6,7 @@ import logging
 from datetime import timedelta
 
 from django.conf import settings
+from django.core.cache import cache
 from django.contrib.auth.hashers import check_password, make_password
 from django.db import transaction
 from django.db.models import F
@@ -17,8 +18,13 @@ from rest_framework_simplejwt.state import token_backend
 from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from apps.audit import services as audit
+from apps.audit.models import AuditAction
+from apps.common.request import client_ip
+from apps.rbac import services as rbac
+
 from .authentication import user_authentication_rule
-from .models import User
+from .models import Position, User
 
 security_log = logging.getLogger("security")
 
@@ -36,14 +42,6 @@ def _burn_password_check(password: str) -> None:
     check_password(password, _dummy_hash)
 
 
-def client_ip(request) -> str:
-    # Behind a trusted proxy, configure it to set X-Forwarded-For correctly.
-    forwarded = request.META.get("HTTP_X_FORWARDED_FOR")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.META.get("REMOTE_ADDR", "unknown")
-
-
 # ---------------------------------------------------------------- tokens
 def issue_refresh_token(user: User) -> RefreshToken:
     return RefreshToken.for_user(user)
@@ -57,11 +55,22 @@ def revoke_all_tokens(user: User) -> None:
     )
 
 
+_ROTATED_KEY = "auth:rotated:%s"  # old jti -> the jti that replaced it
+
+
 def rotate_refresh_token(raw_token: str, request) -> tuple[User, RefreshToken]:
     """
     Exchange a refresh token for a NEW one (the old one is blacklisted).
+
     If an already-used token is presented again, someone may have stolen it:
     we revoke ALL of that user's sessions (refresh-token reuse detection).
+
+    Grace window (REFRESH_REUSE_GRACE_SECONDS, like Auth0 / Okta "reuse interval"):
+    a real browser can send the same token twice within seconds (two tabs refreshing
+    together, or a page reload cutting off a rotation before the new cookie was saved).
+    That is NOT theft, so within the window we issue a fresh token instead - but ONLY
+    if the token was replaced by rotation and its replacement is still valid. Tokens
+    ended by logout, password change or deactivation never get grace.
 
     The calling view must be non-atomic, so the reuse revocation is committed
     even though we answer 401 afterwards.
@@ -69,6 +78,12 @@ def rotate_refresh_token(raw_token: str, request) -> tuple[User, RefreshToken]:
     try:
         old = RefreshToken(raw_token)
     except TokenError:
+        user = _recently_rotated_user(raw_token)
+        if user is not None:
+            security_log.info(
+                "refresh_token_grace_reuse user=%s ip=%s", user.pk, client_ip(request)
+            )
+            return user, issue_refresh_token(user)
         _detect_reuse(raw_token, request)
         raise AuthenticationFailed(SESSION_EXPIRED, code="token_not_valid")
 
@@ -83,7 +98,40 @@ def rotate_refresh_token(raw_token: str, request) -> tuple[User, RefreshToken]:
     with transaction.atomic():
         old.blacklist()
         new = issue_refresh_token(user)
+    grace = settings.REFRESH_REUSE_GRACE_SECONDS
+    if grace > 0:
+        cache.set(
+            _ROTATED_KEY % old[api_settings.JTI_CLAIM], new[api_settings.JTI_CLAIM], timeout=grace
+        )
     return user, new
+
+
+def _recently_rotated_user(raw_token: str):
+    """The token's user if it was rotated moments ago and that session is still alive."""
+    if settings.REFRESH_REUSE_GRACE_SECONDS <= 0:
+        return None
+    try:
+        payload = token_backend.decode(raw_token, verify=True)  # signature + expiry checked
+    except TokenBackendError:
+        return None
+    successor = cache.get(_ROTATED_KEY % payload.get(api_settings.JTI_CLAIM))
+    if not successor:
+        return None  # not a recent rotation (or record expired): no grace, fail secure
+    for _ in range(10):  # follow normal rotations made since then (e.g. by the other tab)
+        nxt = cache.get(_ROTATED_KEY % successor)
+        if not nxt:
+            break
+        successor = nxt
+    if BlacklistedToken.objects.filter(token__jti=successor).exists():
+        return None  # the session was ended (logout / password change / deactivation)
+    user = (
+        User.objects.select_related("branch")
+        .filter(pk=payload.get(api_settings.USER_ID_CLAIM))
+        .first()
+    )
+    if user is None or not user_authentication_rule(user):
+        return None
+    return user
 
 
 def _detect_reuse(raw_token: str, request) -> None:
@@ -161,32 +209,103 @@ def _register_failure(user: User, now, ip: str) -> None:
 
 # ---------------------------------------------------------------- password
 @transaction.atomic
-def change_password(user: User, new_password: str) -> None:
+def change_password(user: User, new_password: str, request=None) -> None:
     user.set_password(new_password)
     user.must_change_password = False
     user.save(update_fields=["password", "must_change_password", "updated_at"])
     revoke_all_tokens(user)  # every other device must log in again
+    audit.record(
+        actor=user,
+        action=AuditAction.USER_PASSWORD_CHANGED,
+        target=user,
+        branch_id=user.branch_id,
+        request=request,
+    )
     security_log.info("password_changed user=%s", user.pk)
 
 
 # ---------------------------------------------------------------- users
 @transaction.atomic
-def create_user(*, actor: User, validated_data: dict) -> User:
+def create_user(*, actor: User, validated_data: dict, request=None) -> User:
+    """`roles` omitted = the standard role of the position (when the actor may give it)."""
     password = validated_data.pop("password")
+    roles = validated_data.pop("roles", None)
     user = User.objects.create_user(
         password=password,
         created_by=actor,
         must_change_password=True,  # the admin knows the first password; user must replace it
         **validated_data,
     )
-    security_log.info("user_created user=%s by=%s role=%s", user.pk, actor.pk, user.role)
+    audit.record(
+        actor=actor,
+        action=AuditAction.USER_CREATED,
+        target=user,
+        changes={
+            "email": user.email,
+            "name": user.name,
+            "position": user.position,
+            "branch": str(user.branch) if user.branch_id else None,
+        },
+        branch_id=user.branch_id,
+        request=request,
+    )
+    if roles is None:
+        rbac.give_standard_role(actor=actor, user=user, request=request)
+    elif roles:
+        rbac.require_permissions(actor, ["roles.assign"])
+        rbac.set_user_roles(actor=actor, target=user, role_ids=[r.pk for r in roles], request=request)
+    security_log.info("user_created user=%s by=%s position=%s", user.pk, actor.pk, user.position)
     return user
 
 
 @transaction.atomic
-def set_deactivated(*, actor: User, target: User, deactivated: bool) -> User:
+def update_user(*, actor: User, target: User, validated_data: dict, request=None) -> User:
+    """Only real changes are saved and audited (from -> to)."""
+    changes = audit.diff(target, validated_data)
+    if not changes:
+        return target
+    old_branch_id = target.branch_id
+    was_branch_head = target.position == Position.BRANCH_HEAD
+    moving = "position" in changes or "branch" in changes
+    if moving:
+        # Rule 9: drop roles that will no longer fit BEFORE the move (a DB trigger insists).
+        new_branch = validated_data.get("branch", target.branch)
+        rbac.remove_misfit_roles(
+            actor=actor,
+            user=target,
+            new_position=validated_data.get("position", target.position),
+            new_branch_id=new_branch.pk if new_branch else None,
+            request=request,
+        )
+    for field, value in validated_data.items():
+        setattr(target, field, value)
+    target.save(update_fields=[*validated_data.keys(), "updated_at"])
+    audit.record(
+        actor=actor,
+        action=AuditAction.USER_UPDATED,
+        target=target,
+        changes=changes,
+        branch_id=target.branch_id or old_branch_id,
+        request=request,
+    )
+    if moving:
+        if was_branch_head:  # a Branch Head left the branch / was demoted -> rule 8
+            rbac.enforce_branch_ceiling(
+                branch_ids=[old_branch_id], actor=actor, request=request,
+                reason=f"Branch Head {target.name} moved or changed position.",
+            )
+        if not target.user_roles.exists():
+            rbac.give_standard_role(actor=actor, user=target, request=request)
+        security_log.info("user_access_changed user=%s by=%s %s", target.pk, actor.pk, changes)
+    return target
+
+
+@transaction.atomic
+def set_deactivated(*, actor: User, target: User, deactivated: bool, request=None) -> User:
     if actor.pk == target.pk:
         raise PermissionDenied("You cannot deactivate your own account.")
+    if target.is_deactivated == deactivated:
+        return target  # nothing to do, nothing to audit
     target.is_deactivated = deactivated
     if not deactivated:  # re-activating also clears any lockout
         target.failed_login_attempts = 0
@@ -196,6 +315,18 @@ def set_deactivated(*, actor: User, target: User, deactivated: bool) -> User:
     )
     if deactivated:
         revoke_all_tokens(target)  # logged out everywhere immediately
+        if target.position == Position.BRANCH_HEAD:  # rule 8 (a branch without heads is left as is)
+            rbac.enforce_branch_ceiling(
+                branch_ids=[target.branch_id], actor=actor, request=request,
+                reason=f"Branch Head {target.name} was deactivated.",
+            )
+    audit.record(
+        actor=actor,
+        action=AuditAction.USER_DEACTIVATED if deactivated else AuditAction.USER_ACTIVATED,
+        target=target,
+        branch_id=target.branch_id,
+        request=request,
+    )
     security_log.info(
         "user_%s user=%s by=%s",
         "deactivated" if deactivated else "activated",

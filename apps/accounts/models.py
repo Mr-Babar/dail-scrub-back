@@ -6,7 +6,10 @@ from django.db.models import Q
 from apps.common.models import BranchScopedQuerySet, TimeStampedModel, UUIDModel
 
 
-class Role(models.TextChoices):
+class Position(models.TextChoices):
+    """Fixed. Decides WHERE a user works (branch scope) and WHO IS ABOVE WHOM.
+    What a user may DO comes from their custom roles (apps/rbac)."""
+
     COMPANY_ADMIN = "company_admin", "Company Admin"
     BRANCH_HEAD = "branch_head", "Branch Head"
     EMPLOYEE = "employee", "Employee"
@@ -44,7 +47,7 @@ class UserManager(BaseUserManager.from_queryset(UserQuerySet)):
     def create_superuser(self, email, password=None, **extra):
         extra.setdefault("is_staff", True)
         extra.setdefault("is_superuser", True)
-        extra.setdefault("role", Role.COMPANY_ADMIN)
+        extra.setdefault("position", Position.COMPANY_ADMIN)
         extra.setdefault("name", "Super User")
         return self._create(email, password, **extra)
 
@@ -52,7 +55,7 @@ class UserManager(BaseUserManager.from_queryset(UserQuerySet)):
 class User(UUIDModel, TimeStampedModel, AbstractBaseUser, PermissionsMixin):
     name = models.CharField(max_length=150)
     email = models.EmailField(max_length=254, unique=True)  # stored lower-case
-    role = models.CharField(max_length=20, choices=Role.choices, default=Role.EMPLOYEE)
+    position = models.CharField(max_length=20, choices=Position.choices, default=Position.EMPLOYEE)
     # PROTECT: a branch that still has users cannot be deleted.
     branch = models.ForeignKey(
         "branches.Branch",
@@ -81,24 +84,24 @@ class User(UUIDModel, TimeStampedModel, AbstractBaseUser, PermissionsMixin):
     class Meta:
         constraints = [
             models.CheckConstraint(
-                condition=Q(role__in=Role.values), name="user_role_valid"
+                condition=Q(position__in=Position.values), name="user_position_valid"
             ),
             # Enforced by the DATABASE, not only by Python code:
             models.CheckConstraint(
                 condition=(
-                    Q(role=Role.COMPANY_ADMIN, branch__isnull=True)
-                    | Q(role__in=[Role.BRANCH_HEAD, Role.EMPLOYEE], branch__isnull=False)
+                    Q(position=Position.COMPANY_ADMIN, branch__isnull=True)
+                    | Q(position__in=[Position.BRANCH_HEAD, Position.EMPLOYEE], branch__isnull=False)
                 ),
-                name="user_branch_matches_role",
+                name="user_branch_matches_position",
             ),
             models.CheckConstraint(
                 condition=~Q(email=""), name="user_email_not_blank"
             ),
         ]
         indexes = [
-            models.Index(fields=["branch", "role"], name="user_branch_role_idx"),
+            models.Index(fields=["branch", "position"], name="user_branch_position_idx"),
             models.Index(fields=["branch", "is_deactivated"], name="user_branch_deact_idx"),
-            models.Index(fields=["role"], name="user_role_idx"),
+            models.Index(fields=["position"], name="user_position_idx"),
             models.Index(fields=["-created_at"], name="user_created_idx"),
         ]
 
@@ -116,7 +119,7 @@ class User(UUIDModel, TimeStampedModel, AbstractBaseUser, PermissionsMixin):
 
     @property
     def can_access_all_branches(self):
-        return self.is_superuser or self.role == Role.COMPANY_ADMIN
+        return self.is_superuser or self.position == Position.COMPANY_ADMIN
 
     @property
     def is_company_admin(self):
@@ -124,7 +127,7 @@ class User(UUIDModel, TimeStampedModel, AbstractBaseUser, PermissionsMixin):
 
     @property
     def is_branch_head(self):
-        return self.role == Role.BRANCH_HEAD
+        return self.position == Position.BRANCH_HEAD
 
     def is_locked(self, now):
         return self.locked_until is not None and self.locked_until > now
