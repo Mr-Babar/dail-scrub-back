@@ -1,7 +1,7 @@
 from django.core.cache import cache
 from rest_framework.test import APITestCase
 
-from apps.accounts.models import Role
+from apps.accounts.models import Position
 from apps.accounts.tests.factories import make_branch, make_user
 
 URL = "/api/v1/branches/"
@@ -12,8 +12,8 @@ class BranchApiTests(APITestCase):
         cache.clear()
         self.lahore = make_branch("Lahore")
         self.karachi = make_branch("Karachi")
-        self.admin = make_user("admin@x.com", role=Role.COMPANY_ADMIN)
-        self.head = make_user("head@x.com", role=Role.BRANCH_HEAD, branch=self.lahore)
+        self.admin = make_user("admin@x.com", position=Position.COMPANY_ADMIN)
+        self.head = make_user("head@x.com", position=Position.BRANCH_HEAD, branch=self.lahore)
         self.emp = make_user("emp@x.com", branch=self.lahore)
 
     def test_company_admin_lists_all(self):
