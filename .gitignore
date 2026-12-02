@@ -24,6 +24,7 @@ env/
 *.sqlite3-journal
 db.sqlite3
 /media/
+/private_media/
 /staticfiles/
 local_settings.py
 

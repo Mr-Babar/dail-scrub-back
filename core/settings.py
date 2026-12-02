@@ -46,6 +46,8 @@ INSTALLED_APPS = [
     "apps.accounts",
     "apps.audit",
     "apps.rbac",
+    "apps.scrub",
+    "apps.bla",
 ]
 
 MIDDLEWARE = [
@@ -161,6 +163,9 @@ REST_FRAMEWORK = {
         "login": "10/min",
         "refresh": "60/min",
         "password": "5/min",
+        "scrub_single": env("THROTTLE_SCRUB_SINGLE", default="30/min"),
+        "scrub_upload": env("THROTTLE_SCRUB_UPLOAD", default="30/hour"),
+        "scrub_download": env("THROTTLE_SCRUB_DOWNLOAD", default="60/min"),
     },
     "EXCEPTION_HANDLER": "apps.common.exceptions.api_exception_handler",
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
@@ -223,6 +228,65 @@ STATIC_ROOT = BASE_DIR / "staticfiles"
 CACHES = {"default": env.cache("CACHE_URL", default="locmemcache://default")}
 
 # --------------------------------------------------------------------------
+# Background jobs (Celery + Redis)
+# --------------------------------------------------------------------------
+CELERY_BROKER_URL = env("CELERY_BROKER_URL", default="redis://127.0.0.1:6379/0")
+CELERY_RESULT_BACKEND = None  # results live in PostgreSQL (ScrubJob), never in Redis
+CELERY_TASK_IGNORE_RESULT = True
+CELERY_ACCEPT_CONTENT = ["json"]
+CELERY_TASK_SERIALIZER = "json"
+CELERY_TIMEZONE = TIME_ZONE
+CELERY_TASK_ACKS_LATE = True  # a crashed worker's task runs again (tasks are idempotent)
+CELERY_TASK_REJECT_ON_WORKER_LOST = True
+CELERY_WORKER_PREFETCH_MULTIPLIER = 1  # long tasks: take one at a time
+CELERY_TASK_TIME_LIMIT = 6 * 3600
+CELERY_TASK_SOFT_TIME_LIMIT = 6 * 3600 - 60
+CELERY_BROKER_TRANSPORT_OPTIONS = {"visibility_timeout": 6 * 3600 + 600}
+CELERY_TASK_ALWAYS_EAGER = env.bool("CELERY_TASK_ALWAYS_EAGER", default=False)
+CELERY_TASK_DEFAULT_QUEUE = "scrub"
+CELERY_TASK_ROUTES = {
+    "apps.scrub.tasks.clean_job": {"queue": "scrub"},
+    "apps.scrub.tasks.check_shard": {"queue": "bla_api"},
+    "apps.scrub.tasks.finish_job": {"queue": "scrub"},
+    "apps.scrub.tasks.*": {"queue": "maintenance"},
+    "apps.bla.tasks.*": {"queue": "maintenance"},
+}
+CELERY_BEAT_SCHEDULE = {
+    "scrub-stuck-jobs": {"task": "apps.scrub.tasks.fail_stuck_jobs", "schedule": 300.0},
+    "scrub-partitions": {"task": "apps.scrub.tasks.maintain_partitions", "schedule": 3600.0},
+    "scrub-old-files": {"task": "apps.scrub.tasks.delete_old_files", "schedule": 3600.0},
+    "bla-partitions": {"task": "apps.bla.tasks.maintain_partitions", "schedule": 3600.0},
+    "bla-api-log-cleanup": {"task": "apps.bla.tasks.delete_old_api_calls", "schedule": 86400.0},
+}
+
+# --------------------------------------------------------------------------
+# Scrub engine (plan 03)
+# --------------------------------------------------------------------------
+# Uploaded files live OUTSIDE any web folder and are never served directly.
+SCRUB_STORAGE_ROOT = Path(env("SCRUB_STORAGE_ROOT", default=str(BASE_DIR / "private_media")))
+SCRUB_MAX_FILE_MB = env.int("SCRUB_MAX_FILE_MB", default=100)
+SCRUB_MAX_XLSX_UNPACKED_MB = env.int("SCRUB_MAX_XLSX_UNPACKED_MB", default=1500)  # zip-bomb guard
+SCRUB_FILE_KEEP_DAYS = env.int("SCRUB_FILE_KEEP_DAYS", default=7)
+SCRUB_BATCH_SIZE = env.int("SCRUB_BATCH_SIZE", default=5000)  # numbers per check batch
+SCRUB_SHARDS = env.int("SCRUB_SHARDS", default=4)  # parallel check tasks per file job
+SCRUB_STUCK_MINUTES = env.int("SCRUB_STUCK_MINUTES", default=15)
+SCRUB_DOWNLOAD_LINK_SECONDS = env.int("SCRUB_DOWNLOAD_LINK_SECONDS", default=60)
+
+# --------------------------------------------------------------------------
+# Blacklist Alliance (plan 03). The key is a secret: only from .env, never logged.
+# --------------------------------------------------------------------------
+BLA_API_KEY = env("BLA_API_KEY", default="")
+BLA_BULK_URL = env(
+    "BLA_BULK_URL", default="https://api.blacklistalliance.net/standard/api/v3/bulklookup/key/"
+)
+BLA_BATCH_SIZE = env.int("BLA_BATCH_SIZE", default=1000)  # numbers per API call
+BLA_TIMEOUT_SECONDS = env.int("BLA_TIMEOUT_SECONDS", default=30)
+BLA_MAX_RETRIES = env.int("BLA_MAX_RETRIES", default=3)
+BLA_CLEAN_DAYS = env.int("BLA_CLEAN_DAYS", default=7)
+BLA_CLEAN_CODES = env.list("BLA_CLEAN_CODES", default=["federal-dnc"])
+BLA_API_LOG_KEEP_DAYS = env.int("BLA_API_LOG_KEEP_DAYS", default=90)
+
+# --------------------------------------------------------------------------
 # Logging  (security events go to the "security" logger)
 # --------------------------------------------------------------------------
 LOGGING = {
@@ -237,6 +301,7 @@ LOGGING = {
     "loggers": {
         "security": {"handlers": ["console"], "level": "INFO", "propagate": False},
         "django.request": {"handlers": ["console"], "level": "WARNING", "propagate": False},
+        "apps": {"handlers": ["console"], "level": env("APP_LOG_LEVEL", default="INFO"), "propagate": False},
     },
 }
 

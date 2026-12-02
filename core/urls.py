@@ -10,6 +10,8 @@ api_v1 = [
     path("", include("apps.branches.urls")),
     path("", include("apps.rbac.urls")),
     path("", include("apps.audit.urls")),
+    path("", include("apps.scrub.urls")),
+    path("", include("apps.bla.urls")),
 ]
 
 urlpatterns = [
