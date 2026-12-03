@@ -30,6 +30,7 @@ class Category:
     FEATURE = "feature"
     SCRUB = "scrub"
     BLA = "bla"
+    COMPANY = "company"
 
     choices = [
         (USERS, "Users"),
@@ -39,6 +40,7 @@ class Category:
         (FEATURE, "Scrub features"),
         (SCRUB, "Scrub jobs"),
         (BLA, "BLA Data Bank"),
+        (COMPANY, "Company"),
     ]
 
 
@@ -106,6 +108,9 @@ CATALOG: tuple[PermissionDef, ...] = (
        Category.SCRUB, default=[BH, EMP], allowed=[BH, EMP]),
     _p("scrub.jobs.download", "Download results", "Download scrub result files.",
        Category.SCRUB, default=[BH, EMP], allowed=[BH, EMP]),
+    # ---- company settings (Company Admin only: no position may hold it in a role)
+    _p("company.manage", "Company settings", "Change the company name, logo, favicon and main color.",
+       Category.COMPANY),
     # ---- BLA Data Bank (plan 03)
     _p("bla.bank.view", "View Data Bank",
        "See the BLA Data Bank: numbers your branch checked, with the latest status.",

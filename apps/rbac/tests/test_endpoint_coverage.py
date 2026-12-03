@@ -52,4 +52,8 @@ class EndpointCoverageTests(SimpleTestCase):
                 public.add(cls.__name__)
         # DownloadView: one-time download links (plan 03) - the random single-use token is the
         # permission, and the owner's access is checked again when the link is opened.
-        self.assertEqual(public, {"HealthView", "LoginView", "RefreshView", "LogoutView", "DownloadView"})
+        # PublicConfigView: the company name for the login page (display-only, no secrets).
+        self.assertEqual(
+            public, {"HealthView", "LoginView", "RefreshView", "LogoutView", "DownloadView", "PublicConfigView",
+                     "LogoView", "FaviconView"}
+        )
