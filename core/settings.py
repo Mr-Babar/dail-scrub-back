@@ -25,6 +25,7 @@ DEBUG = env.bool("DJANGO_DEBUG", default=False)
 ALLOWED_HOSTS = env.list("DJANGO_ALLOWED_HOSTS", default=[])
 
 # The business has exactly ONE company. It has no table, only a name.
+# Starting value only: the Company Admin changes name, logo, favicon and color in the app.
 COMPANY_NAME = env("COMPANY_NAME", default="Dail Scrub")
 
 INSTALLED_APPS = [
@@ -48,6 +49,7 @@ INSTALLED_APPS = [
     "apps.rbac",
     "apps.scrub",
     "apps.bla",
+    "apps.company",
 ]
 
 MIDDLEWARE = [
@@ -172,7 +174,7 @@ REST_FRAMEWORK = {
 }
 
 SPECTACULAR_SETTINGS = {
-    "TITLE": "Dail Scrub API",
+    "TITLE": f"{COMPANY_NAME} API",
     "DESCRIPTION": "Branch based management API",
     "VERSION": "1.0.0",
     "SERVE_INCLUDE_SCHEMA": False,
