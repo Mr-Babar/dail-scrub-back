@@ -17,6 +17,7 @@ from apps.audit import services as audit
 from apps.audit.models import AuditAction
 from apps.branches.models import Branch
 from apps.rbac import services as rbac
+from apps.rbac.exceptions import PermissionMissing
 
 from . import downloads, pipeline, registry
 from .exceptions import (
@@ -63,6 +64,34 @@ def resolve_branch(user, branch_id) -> Branch:
     if not branch.is_active:
         raise ValidationError({"branch": ["This branch is switched off."]})
     return branch
+
+
+# ======================================================================= who sees which jobs
+BRANCH_JOBS = "scrub.jobs.view"
+
+
+def visible_jobs(user, queryset=None):
+    """THE rule for job history (used by list, detail, cancel, download links, downloads):
+
+      * own jobs            -> anyone who can scrub (any scrub feature)
+      * all branch jobs     -> `scrub.jobs.view` (Company Admin: every branch)
+      * neither             -> 403
+    """
+    queryset = ScrubJob.objects.all() if queryset is None else queryset
+    queryset = queryset.for_user(user)  # branch isolation first, always
+    if rbac.has_permissions(user, [BRANCH_JOBS]):
+        return queryset
+    if user_feature_codes(user):
+        return queryset.filter(created_by=user)
+    raise PermissionMissing({BRANCH_JOBS})
+
+
+def visible_files(user):
+    """Uploaded files follow the same rule: own uploads, or the branch's with `scrub.jobs.view`."""
+    queryset = ScrubFile.objects.for_user(user)
+    if rbac.has_permissions(user, [BRANCH_JOBS]):
+        return queryset
+    return queryset.filter(uploaded_by=user)
 
 
 def results_available(job: ScrubJob) -> bool:
@@ -256,7 +285,7 @@ def create_job_download_link(*, actor, job: ScrubJob, file_type: str, request=No
 def job_download(user, params):
     """Runs when the one-time link is opened: access is checked again, right now."""
     rbac.require_permissions(user, ["scrub.jobs.download"])
-    job = ScrubJob.objects.for_user(user).filter(pk=params["job_id"]).first()
+    job = visible_jobs(user).filter(pk=params["job_id"]).first()
     if job is None:
         raise NotFound()
     if not results_available(job):

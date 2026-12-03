@@ -347,3 +347,65 @@ class QueryPlanTests(ScrubTestCase):
             self.assertIn("Index", plan)
             self.assertNotIn("Seq Scan", plan)
             self.assertNotIn(f"p{(today - dt.timedelta(days=1)):%Y%m%d}", plan)  # one day partition only
+
+
+class OwnJobsTests(ScrubTestCase):
+    """Anyone who can scrub sees THEIR OWN jobs; `scrub.jobs.view` = the whole branch."""
+
+    def setUp(self):
+        super().setUp()
+        from apps.accounts.tests.factories import give_role, make_role, make_user
+
+        only_scrub = make_role("Only BLA", ["scrub.bla"])
+        scrub_download = make_role("BLA + download", ["scrub.bla", "scrub.jobs.download"])
+        # no standard role: nothing except what is given here
+        self.ali = make_user("ali@x.com", branch=self.lahore, standard_role=False)
+        give_role(self.ali, only_scrub)
+        self.sara = make_user("sara@x.com", branch=self.lahore, standard_role=False)
+        give_role(self.sara, scrub_download)
+        self.nobody = make_user("nobody@x.com", branch=self.lahore, standard_role=False)
+
+    def test_own_jobs_only_without_branch_permission(self):
+        mine = self.run_file_job(["5552220001"], user=self.ali)
+        other = self.run_file_job(["5552220002"], user=self.emp)  # emp has scrub.jobs.view
+        self.as_user(self.ali)
+        listed = self.client.get("/api/v1/scrub/jobs/").data
+        self.assertEqual([j["id"] for j in listed["results"]], [mine["id"]])
+        self.assertEqual(self.client.get(f"/api/v1/scrub/jobs/{mine['id']}/").status_code, 200)
+        self.assertEqual(self.client.get(f"/api/v1/scrub/jobs/{other['id']}/").status_code, 404)
+        # emp (scrub.jobs.view) sees the whole branch
+        self.as_user(self.emp)
+        self.assertEqual(self.client.get("/api/v1/scrub/jobs/").data["count"], 2)
+
+    def test_no_feature_no_branch_permission_is_403(self):
+        self.as_user(self.nobody)
+        res = self.client.get("/api/v1/scrub/jobs/")
+        self.assertEqual(res.status_code, 403)
+        self.assertEqual(res.data["error"]["details"]["missing"], ["scrub.jobs.view"])
+
+    def test_cancel_own_job(self):
+        self.as_user(self.ali)
+        up = self.upload(csv_upload(["5552220001"]))
+        job = self.client.post("/api/v1/scrub/jobs/", {"file": up.data["id"], "phone_column": 0,
+                                                        "features": ["bla"]}, format="json").data
+        self.assertTrue(job["can_cancel"])
+        self.assertEqual(self.client.post(f"/api/v1/scrub/jobs/{job['id']}/cancel/").data["status"], "cancelled")
+
+    def test_download_needs_download_permission(self):
+        mine = self.run_file_job(["5552220001"], user=self.ali)
+        res = self.client.post(f"/api/v1/scrub/jobs/{mine['id']}/download-link/", {"type": "all"}, format="json")
+        self.assertEqual(res.status_code, 403)
+        own = self.run_file_job(["5552220003"], user=self.sara)
+        res, rows = self.download(own["id"], "all")
+        self.assertEqual(rows[1][0], "5552220003")
+        # Sara cannot download a coworker's job: she does not even see it
+        res = self.client.post(f"/api/v1/scrub/jobs/{mine['id']}/download-link/", {"type": "all"}, format="json")
+        self.assertEqual(res.status_code, 404)
+
+    def test_cannot_start_job_on_coworkers_file(self):
+        self.as_user(self.emp)
+        up = self.upload(csv_upload(["5552220001"]))
+        self.as_user(self.ali)
+        res = self.client.post("/api/v1/scrub/jobs/", {"file": up.data["id"], "phone_column": 0,
+                                                        "features": ["bla"]}, format="json")
+        self.assertEqual(res.status_code, 404)

@@ -1,5 +1,5 @@
 from django.db import transaction
-from django.http import StreamingHttpResponse
+from django.http import HttpResponseBase, StreamingHttpResponse
 from django.utils.decorators import method_decorator
 from django_filters import rest_framework as filters
 from drf_spectacular.utils import extend_schema, inline_serializer
@@ -13,13 +13,12 @@ from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
 from apps.accounts.models import User
-from apps.common.mixins import BranchScopedViewSetMixin
 from apps.rbac import services as rbac
 from apps.rbac.drf import AUTHENTICATED
 
 from . import downloads, registry, services
 from .exceptions import DownloadLinkExpired
-from .models import JobStatus, JobType, ScrubFile, ScrubJob
+from .models import JobStatus, JobType, ScrubJob
 from .serializers import (
     DownloadLinkResponse, DownloadLinkSerializer, ScrubFileSerializer, ScrubJobSerializer,
     SingleSerializer, StartJobSerializer, UploadSerializer,
@@ -94,18 +93,19 @@ class JobFilter(filters.FilterSet):
 
 
 class ScrubJobViewSet(
-    BranchScopedViewSetMixin,
     mixins.ListModelMixin,
     mixins.RetrieveModelMixin,
     viewsets.GenericViewSet,
 ):
     queryset = ScrubJob.objects.select_related("branch", "created_by", "file")
     serializer_class = ScrubJobSerializer
+    # Who sees which jobs is decided in services.visible_jobs (own jobs for anyone who can
+    # scrub, the whole branch with scrub.jobs.view); it raises 403 for everyone else.
     required_permissions = {
-        "list": "scrub.jobs.view",
-        "retrieve": "scrub.jobs.view",
+        "list": AUTHENTICATED,
+        "retrieve": AUTHENTICATED,
         "create": AUTHENTICATED,  # needs the ticked features (checked in service)
-        "cancel": "scrub.jobs.view",
+        "cancel": AUTHENTICATED,  # + owner / Branch Head / Company Admin (service)
         "download_link": "scrub.jobs.download",
     }
     filterset_class = JobFilter
@@ -117,13 +117,17 @@ class ScrubJobViewSet(
     def get_queryset(self):
         if getattr(self, "swagger_fake_view", False):
             return ScrubJob.objects.none()
-        return super().get_queryset()
+        queryset = services.visible_jobs(self.request.user, self.queryset)
+        branch_id = self.request.query_params.get("branch")
+        if branch_id and self.request.user.can_access_all_branches:
+            queryset = queryset.filter(branch_id=branch_id)
+        return queryset
 
     @extend_schema(request=StartJobSerializer, responses={202: ScrubJobSerializer})
     def create(self, request):
         body = StartJobSerializer(data=request.data)
         body.is_valid(raise_exception=True)
-        scrub_file = ScrubFile.objects.for_user(request.user).select_related("branch").filter(
+        scrub_file = services.visible_files(request.user).select_related("branch").filter(
             pk=body.validated_data["file"]
         ).first()
         if scrub_file is None:
@@ -169,7 +173,10 @@ class DownloadView(APIView):
         user = User.objects.select_related("branch").filter(pk=payload["user_id"]).first()
         if user is None or not user.is_active or (user.branch_id and not user.branch.is_active):
             raise DownloadLinkExpired()
-        filename, chunks = downloads.handler_for(payload["kind"])(user, payload["params"])
+        result = downloads.handler_for(payload["kind"])(user, payload["params"])
+        if isinstance(result, HttpResponseBase):  # e.g. a ready file (Data Bank export)
+            return result
+        filename, chunks = result
         response = StreamingHttpResponse(chunks, content_type="text/csv; charset=utf-8")
         response["Content-Disposition"] = f'attachment; filename="{filename}"'
         response["Cache-Control"] = "no-store"
