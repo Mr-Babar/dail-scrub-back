@@ -25,6 +25,7 @@ from . import registry
 from .models import RUNNING_STATUSES, CheckStatus, FinalStatus, JobStatus, ScrubJob
 from .phone import clean_phone
 from .readers import cell_text, iter_rows
+from .storage import local_copy
 
 log = logging.getLogger(__name__)
 
@@ -103,10 +104,11 @@ def _load_numbers(job: ScrubJob) -> dict:
     column = job.phone_column
     stage = f"scrub_stage_{job.pk.hex}"
     total = empty = 0
-    path = job.file.file.path
     first_row = 2 if job.file.has_header else 1
+    suffix = f".{job.file.file_type}"
 
-    with transaction.atomic(), connection.cursor() as cur:
+    # S3: the file is copied to a temp file first (deleted afterwards); local disk: no copy.
+    with local_copy(job.file.file, suffix=suffix) as path, transaction.atomic(), connection.cursor() as cur:
         cur.execute(f'DROP TABLE IF EXISTS "{stage}"')
         cur.execute(
             f'CREATE TEMP TABLE "{stage}" '

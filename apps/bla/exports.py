@@ -15,8 +15,10 @@ import csv
 import datetime as dt
 import logging
 import os
+import tempfile
 
 from django.conf import settings
+from django.core.files import File
 from django.db import connection, transaction
 from django.http import FileResponse
 from django.utils import timezone
@@ -120,15 +122,12 @@ def build_export(export_id) -> None:
     ):
         return  # already built / failed / picked up by another worker
     export = BlaExport.objects.get(pk=export_id)
-    storage = export.file.storage
-    name = export.file.field.generate_filename(export, "export.csv")
-    path = storage.path(name)
-    temp = f"{path}.part"
-    os.makedirs(os.path.dirname(path), exist_ok=True)
     branch = str(export.branch_id) if export.branch_id else None
     written = 0
+    # Built in a temp file first; only a COMPLETE file is handed to the storage (disk or S3).
+    fd, temp = tempfile.mkstemp(suffix=".csv", prefix="bla-export-")
     try:
-        with open(temp, "w", newline="", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", newline="", encoding="utf-8") as fh:
             writer = csv.writer(fh)
             writer.writerow(HEADER)
             for row in services._bank_rows(branch, export.status_filter, export.area_codes):
@@ -138,15 +137,18 @@ def build_export(export_id) -> None:
                     BlaExport.objects.filter(pk=export.pk).update(
                         written_rows=written, heartbeat_at=timezone.now()
                     )
-        os.replace(temp, path)  # the file appears complete or not at all
+        size = os.path.getsize(temp)
+        with open(temp, "rb") as fh:
+            name = export.file.storage.save(export.file.field.generate_filename(export, "export.csv"), File(fh))
     except Exception as exc:
         log.exception("export failed export=%s", export.pk)
-        if os.path.exists(temp):
-            os.remove(temp)
         _fail(export.pk, f"The export could not be created: {type(exc).__name__}.")
         return
+    finally:
+        if os.path.exists(temp):
+            os.remove(temp)
     BlaExport.objects.filter(pk=export.pk, state=ExportState.RUNNING).update(
-        state=ExportState.COMPLETED, file=name, size_bytes=os.path.getsize(path),
+        state=ExportState.COMPLETED, file=name, size_bytes=size,
         written_rows=written, finished_at=timezone.now(), heartbeat_at=timezone.now(),
     )
     log.info("export completed export=%s rows=%s", export.pk, written)
