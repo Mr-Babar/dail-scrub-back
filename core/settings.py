@@ -264,8 +264,47 @@ CELERY_BEAT_SCHEDULE = {
 # --------------------------------------------------------------------------
 # Scrub engine (plan 03)
 # --------------------------------------------------------------------------
-# Uploaded files live OUTSIDE any web folder and are never served directly.
+# Uploaded files / exports are PRIVATE: never served by URL, only through one-time links.
+# STORAGE_BACKEND=local -> this server's disk (SCRUB_STORAGE_ROOT), outside any web folder
+# STORAGE_BACKEND=s3    -> private, encrypted S3 bucket (see "Md files/media-setup.md")
+STORAGE_BACKEND = env("STORAGE_BACKEND", default="local")
 SCRUB_STORAGE_ROOT = Path(env("SCRUB_STORAGE_ROOT", default=str(BASE_DIR / "private_media")))
+AWS_STORAGE_BUCKET_NAME = env("AWS_STORAGE_BUCKET_NAME", default="")
+AWS_S3_REGION_NAME = env("AWS_S3_REGION_NAME", default="us-east-1")
+AWS_S3_LOCATION = env("AWS_S3_LOCATION", default="private")  # folder inside the bucket
+AWS_S3_ENDPOINT_URL = env("AWS_S3_ENDPOINT_URL", default=None)  # only for S3-compatible services
+AWS_S3_KMS_KEY_ID = env("AWS_S3_KMS_KEY_ID", default="")  # empty = SSE-S3 (AES256)
+if STORAGE_BACKEND not in ("local", "s3"):
+    raise ValueError("STORAGE_BACKEND must be 'local' or 's3'.")
+if STORAGE_BACKEND == "s3":
+    if not AWS_STORAGE_BUCKET_NAME:
+        raise ValueError("STORAGE_BACKEND=s3 needs AWS_STORAGE_BUCKET_NAME.")
+    _encryption = (
+        {"ServerSideEncryption": "aws:kms", "SSEKMSKeyId": AWS_S3_KMS_KEY_ID}
+        if AWS_S3_KMS_KEY_ID else {"ServerSideEncryption": "AES256"}
+    )
+    STORAGES = {
+        "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+        "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+        "private": {
+            "BACKEND": "storages.backends.s3.S3Storage",
+            "OPTIONS": {
+                "bucket_name": AWS_STORAGE_BUCKET_NAME,
+                "region_name": AWS_S3_REGION_NAME,
+                "endpoint_url": AWS_S3_ENDPOINT_URL,
+                "location": AWS_S3_LOCATION,
+                # Keys: from AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY env vars, or (best on AWS)
+                # the server's IAM role. Never written in code.
+                "default_acl": None,  # bucket owner enforced: no per-file ACLs, nothing public
+                "file_overwrite": False,  # never replace an existing object by accident
+                "object_parameters": _encryption,  # every object encrypted at rest
+                "querystring_auth": True,  # if a URL is ever made, it is signed...
+                "querystring_expire": 60,  # ...and expires in 60 seconds
+                "signature_version": "s3v4",
+                "addressing_style": "virtual",
+            },
+        },
+    }
 SCRUB_MAX_FILE_MB = env.int("SCRUB_MAX_FILE_MB", default=100)
 SCRUB_MAX_XLSX_UNPACKED_MB = env.int("SCRUB_MAX_XLSX_UNPACKED_MB", default=1500)  # zip-bomb guard
 SCRUB_FILE_KEEP_DAYS = env.int("SCRUB_FILE_KEEP_DAYS", default=7)
