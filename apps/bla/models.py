@@ -14,9 +14,12 @@ Big tables (made by SQL in migration 0002, `managed = False`):
 """
 import uuid
 
+from django.contrib.postgres.fields import ArrayField
 from django.contrib.postgres.indexes import BrinIndex
 from django.db import models
 from django.db.models import Q
+
+from apps.scrub.storage import private_storage
 
 # Counter scope for Company Admin totals (whole company). Branch scopes use the branch id.
 COMPANY_SCOPE = uuid.UUID(int=0)
@@ -149,3 +152,76 @@ class BlaBankCounter(models.Model):
     class Meta:
         managed = False
         db_table = "bla_bankcounter"
+
+
+# ----------------------------------------------------------------------- background exports
+class ExportState(models.TextChoices):
+    PENDING = "pending", "Waiting"
+    RUNNING = "running", "Preparing"
+    COMPLETED = "completed", "Ready"
+    FAILED = "failed", "Failed"
+    EXPIRED = "expired", "Removed"
+
+
+EXPORT_ACTIVE = (ExportState.PENDING, ExportState.RUNNING)
+MAX_EXPORT_AREA_CODES = 1000
+
+
+def export_upload_path(instance, filename):
+    from django.utils import timezone
+
+    return f"bla_exports/{timezone.now():%Y/%m/%d}/{uuid.uuid4().hex}.csv"
+
+
+class BlaExport(models.Model):
+    """A Data Bank CSV built in the background (plan 03, section 9): the file is written by a
+    Celery worker, then downloaded with a one-time link. Removed after SCRUB_FILE_KEEP_DAYS."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    created_by = models.ForeignKey("accounts.User", on_delete=models.PROTECT, related_name="+")
+    # NULL = the whole company (Company Admin only)
+    branch = models.ForeignKey("branches.Branch", on_delete=models.PROTECT, null=True, blank=True, related_name="+")
+    status_filter = models.SmallIntegerField(choices=BankStatus.choices, null=True, blank=True)
+    area_codes = ArrayField(models.SmallIntegerField(), default=list, blank=True)
+    state = models.CharField(max_length=10, choices=ExportState.choices, default=ExportState.PENDING)
+    total_rows = models.PositiveBigIntegerField(default=0)  # expected, from the counters
+    written_rows = models.PositiveBigIntegerField(default=0)
+    file = models.FileField(storage=private_storage, upload_to=export_upload_path, max_length=255, blank=True)
+    size_bytes = models.PositiveBigIntegerField(default=0)
+    error_message = models.CharField(max_length=500, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    heartbeat_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=Q(state__in=ExportState.values), name="blaexport_state_valid"),
+            models.CheckConstraint(
+                condition=Q(status_filter__isnull=True) | Q(status_filter__in=BankStatus.values),
+                name="blaexport_status_valid",
+            ),
+            models.CheckConstraint(
+                condition=Q(area_codes__len__lte=MAX_EXPORT_AREA_CODES), name="blaexport_area_codes_max"
+            ),
+            models.CheckConstraint(
+                condition=~Q(state=ExportState.COMPLETED) | ~Q(file=""), name="blaexport_completed_has_file"
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["created_by", "-created_at"], name="blaexport_user_created_idx"),
+            models.Index(
+                fields=["state", "heartbeat_at"], name="blaexport_active_idx",
+                condition=Q(state__in=[s.value for s in EXPORT_ACTIVE]),
+            ),
+            models.Index(
+                fields=["finished_at"], name="blaexport_completed_idx", condition=Q(state=ExportState.COMPLETED),
+            ),
+        ]
+
+    def __str__(self):
+        return f"Data Bank export {self.pk} ({self.state})"
+
+    @property
+    def is_active(self):
+        return self.state in EXPORT_ACTIVE

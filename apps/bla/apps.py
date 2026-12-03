@@ -9,6 +9,6 @@ class BlaConfig(AppConfig):
     def ready(self):
         from apps.scrub import downloads
 
-        from . import services
+        from . import exports
 
-        downloads.register("bla_bank", services.bank_download)
+        downloads.register("bla_export", exports.export_download)

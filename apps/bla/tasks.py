@@ -8,6 +8,7 @@ from django.utils import timezone
 
 from apps.common.partitions import create_day_partitions, drop_day_partitions_before
 
+from . import exports
 from .checker import CLEAN_TABLE
 from .models import BlaApiCall
 
@@ -35,3 +36,17 @@ def delete_old_api_calls(batch: int = 10_000) -> int:
     if deleted:
         log.info("old BLA API call rows deleted: %s", deleted)
     return deleted
+
+
+@shared_task(name="apps.bla.tasks.build_export")
+def build_export(export_id: str) -> None:
+    exports.build_export(export_id)
+
+
+@shared_task(name="apps.bla.tasks.maintain_exports")
+def maintain_exports() -> None:
+    """Stuck exports -> failed. Files older than the keep period -> removed."""
+    failed = exports.fail_stuck()
+    removed = exports.delete_old_files()
+    if failed or removed:
+        log.info("exports maintenance failed=%s removed=%s", failed, removed)

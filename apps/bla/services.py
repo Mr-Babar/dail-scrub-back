@@ -181,36 +181,7 @@ def area_codes(user, params) -> list[dict]:
     return list(out.values())
 
 
-# ======================================================================= export
-def create_bank_download_link(*, actor, data: dict, request=None) -> dict:
-    scope = resolve_scope(actor, data.get("branch"))
-    status = _parse_status(data.get("status"))
-    raw_codes = data.get("area_codes") or []
-    if len(raw_codes) > MAX_AREA_CODES:
-        raise ValidationError({"area_codes": [f"At most {MAX_AREA_CODES} area codes."]})
-    areas = sorted({_parse_area(c) for c in raw_codes})
-    audit.record(
-        actor=actor, action=AuditAction.BLA_BANK_EXPORTED, target=actor,
-        branch_id=scope, request=request,
-        changes={"status": data.get("status") or "all", "area_codes": [f"{a:03d}" for a in areas][:50],
-                 "scope": "company" if scope is None else "branch"},
-    )
-    params = {"branch": str(scope) if scope else None, "status": status, "areas": areas}
-    return downloads.create_link(user=actor, kind="bla_bank", params=params)
-
-
-def bank_download(user, params):
-    """Runs when the one-time link is opened: access is checked again, right now."""
-    rbac.require_permissions(user, ["bla.bank.download"])
-    scope = params["branch"]
-    if not user.can_access_all_branches:
-        if scope is None or str(user.branch_id) != scope:
-            raise NotFound()
-    name = f"bla_data_bank_{timezone.localdate():%Y%m%d}.csv"
-    header = ["phone", "status", "reason", "country", "first_checked_at", "last_checked_at"]
-    return name, downloads.csv_chunks(header, _bank_rows(scope, params["status"], params["areas"]))
-
-
+# ======================================================================= export rows (used by exports.py)
 def _bank_rows(scope, status, areas) -> Iterator[list]:
     ranges = [area_range(a) for a in areas] if areas else [(0, MAX_PHONE)]
     for low, high in ranges:
