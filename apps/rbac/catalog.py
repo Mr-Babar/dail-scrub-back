@@ -100,7 +100,9 @@ CATALOG: tuple[PermissionDef, ...] = (
     _p("scrub.voip", "VoIP Check", "Check whether numbers are VoIP lines.",
        Category.FEATURE, feature=True, allowed=[BH, EMP]),
     # ---- scrub jobs
-    _p("scrub.jobs.view", "View scrub jobs", "See the branch's scrub job history.",
+    _p("scrub.jobs.view", "View all branch jobs",
+       "See every scrub job of your branch, not only your own. "
+       "Everyone who can scrub always sees their own jobs.",
        Category.SCRUB, default=[BH, EMP], allowed=[BH, EMP]),
     _p("scrub.jobs.download", "Download results", "Download scrub result files.",
        Category.SCRUB, default=[BH, EMP], allowed=[BH, EMP]),
