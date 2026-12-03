@@ -1,6 +1,7 @@
 """BLA app: rule, API client, saved answers (7 days / forever), Data Bank (option A), usage."""
 import datetime as dt
 import json
+import os
 import re
 from unittest import mock
 
@@ -11,7 +12,9 @@ from django.utils import timezone
 
 from apps.bla import services
 from apps.bla.client import BlaApiError, BlaClient
-from apps.bla.models import COMPANY_SCOPE, BlaApiCall, BlaBankCounter, BlaBranchNumber, BlaDataBank
+from apps.audit.models import AuditAction, AuditLog
+from apps.bla.models import COMPANY_SCOPE, BlaApiCall, BlaBankCounter, BlaBranchNumber, BlaDataBank, BlaExport
+from apps.rbac.models import RolePermission
 from apps.bla.rules import classify
 from apps.bla.tasks import maintain_partitions
 from apps.scrub.tests.helpers import ScrubTestCase
@@ -213,19 +216,9 @@ class DataBankTests(ScrubTestCase):
             seen += [r["phone"] for r in page["results"]]
         self.assertEqual(seen, [f"55522200{i:02d}" for i in range(7)])
 
-    def test_export_with_area_codes_and_permissions(self):
-        self.run_file_job(["5552220001", "2125550000", "3105550000"], user=self.emp)
-        self.as_user(self.emp)
-        link = self.client.post("/api/v1/bla/bank/download-link/", {"area_codes": ["310", "212"]},
-                                format="json").data
-        _, rows = self.fetch(link["url"])
-        self.assertEqual(rows[0][:4], ["phone", "status", "reason", "country"])
-        self.assertEqual([r[0] for r in rows[1:]], ["2125550000", "3105550000"])
-        bad = self.client.post("/api/v1/bla/bank/download-link/", {"area_codes": ["31"]}, format="json")
-        self.assertEqual(bad.status_code, 400)
-        self.as_user(self.no_feature)  # no bla.bank.view / download
+    def test_bank_page_needs_permission(self):
+        self.as_user(self.no_feature)  # no bla.bank.view
         self.assertEqual(self.client.get("/api/v1/bla/bank/").status_code, 403)
-        self.assertEqual(self.client.post("/api/v1/bla/bank/download-link/", {}, format="json").status_code, 403)
 
     def test_usage_only_with_permission(self):
         self.run_file_job(["5552220001", "5552220002", "5552220003"], user=self.emp)
@@ -284,3 +277,116 @@ class BankQueryPlanTests(ScrubTestCase):
         # a single number touches ONE of the 32 parts
         one = self._plan("SELECT * FROM bla_databank WHERE phone = %s", [5552220001])
         self.assertEqual(len(set(re.findall("bla_databank_h[0-9]+", one))), 1)
+
+
+class ExportTests(ScrubTestCase):
+    """Data Bank CSV built in the background (eager Celery here)."""
+
+    URL = "/api/v1/bla/bank/exports/"
+
+    def setUp(self):
+        super().setUp()
+        self.bla.bad["2125550000"] = "litigator"
+        self.run_file_job(["5552220001", "2125550000", "3105550000"], user=self.emp)
+        self.as_user(self.emp)
+
+    def export(self, **body):
+        with self.captureOnCommitCallbacks(execute=True):
+            res = self.client.post(self.URL, body, format="json")
+        if res.status_code != 202:
+            return res
+        return self.client.get(f"{self.URL}{res.data['id']}/")
+
+    def download(self, export_id):
+        link = self.client.post(f"{self.URL}{export_id}/download-link/")
+        assert link.status_code == 200, link.data
+        return self.fetch(link.data["url"])
+
+    def test_export_built_in_background_and_downloaded(self):
+        res = self.export(area_codes=["310", "212"])
+        data = res.data
+        self.assertEqual((data["state"], data["total_rows"], data["written_rows"], data["progress"]),
+                         ("completed", 2, 2, 100))
+        self.assertGreater(data["size_bytes"], 0)
+        self.assertIsNotNone(data["expires_at"])
+        _, rows = self.download(data["id"])
+        self.assertEqual(rows[0][:4], ["phone", "status", "reason", "country"])
+        self.assertEqual([r[:3] for r in rows[1:]], [["2125550000", "flagged", "litigator"],
+                                                     ["3105550000", "clean", ""]])
+        self.assertTrue(AuditLog.objects.filter(action=AuditAction.BLA_BANK_EXPORTED, actor=self.emp).exists())
+
+    def test_status_filter_and_whole_branch(self):
+        self.assertEqual(self.export(status="flagged").data["written_rows"], 1)
+        self.assertEqual(self.export().data["written_rows"], 3)
+
+    def test_company_admin_whole_company(self):
+        self.run_file_job(["6662220003"], user=self.karachi_emp)
+        self.as_user(self.admin)
+        self.assertEqual(self.export().data["written_rows"], 4)
+        self.assertEqual(self.export(branch=str(self.karachi.pk)).data["written_rows"], 1)
+
+    def test_exports_are_personal(self):
+        export_id = self.export().data["id"]
+        self.as_user(self.emp2)  # same branch, also allowed to download
+        self.assertEqual(self.client.get(self.URL).data["count"], 0)
+        self.assertEqual(self.client.get(f"{self.URL}{export_id}/").status_code, 404)
+        self.assertEqual(self.client.post(f"{self.URL}{export_id}/download-link/").status_code, 404)
+
+    def test_permission_and_validation(self):
+        self.as_user(self.no_feature)
+        self.assertEqual(self.client.post(self.URL, {}, format="json").status_code, 403)
+        self.as_user(self.emp)
+        self.assertEqual(self.client.post(self.URL, {"area_codes": ["31"]}, format="json").status_code, 400)
+
+    def test_running_limit(self):
+        with override_settings(BLA_EXPORT_MAX_RUNNING_PER_USER=1):
+            first = self.client.post(self.URL, {}, format="json")  # on_commit not run: stays pending
+            self.assertEqual(first.status_code, 202)
+            second = self.client.post(self.URL, {}, format="json")
+            self.assertEqual(second.status_code, 409)
+            self.assertEqual(second.data["error"]["code"], "export_in_progress")
+
+    def test_not_ready_and_failed_export_leaves_no_file(self):
+        pending = self.client.post(self.URL, {}, format="json").data
+        res = self.client.post(f"{self.URL}{pending['id']}/download-link/")
+        self.assertEqual(res.data["error"]["code"], "export_not_ready")
+        with mock.patch("apps.bla.services._bank_rows", side_effect=RuntimeError("db gone")):
+            from apps.bla.exports import build_export
+
+            build_export(pending["id"])
+        export = BlaExport.objects.get(pk=pending["id"])
+        self.assertEqual(export.state, "failed")
+        self.assertFalse(export.file)
+        import os
+
+        leftovers = [f for _, _, files in os.walk(self.storage) for f in files if f.endswith(".part")]
+        self.assertEqual(leftovers, [])
+
+    def test_old_files_removed(self):
+        from apps.bla.tasks import maintain_exports
+
+        data = self.export().data
+        export = BlaExport.objects.get(pk=data["id"])
+        path = export.file.path
+        BlaExport.objects.filter(pk=export.pk).update(finished_at=timezone.now() - dt.timedelta(days=8))
+        maintain_exports()
+        export.refresh_from_db()
+        self.assertEqual(export.state, "expired")
+        self.assertFalse(os.path.exists(path))
+        res = self.client.post(f"{self.URL}{export.pk}/download-link/")
+        self.assertEqual(res.status_code, 410)
+
+    def test_stuck_export_fails(self):
+        from apps.bla.tasks import maintain_exports
+
+        pending = self.client.post(self.URL, {}, format="json").data
+        BlaExport.objects.filter(pk=pending["id"]).update(created_at=timezone.now() - dt.timedelta(hours=1))
+        maintain_exports()
+        self.assertEqual(BlaExport.objects.get(pk=pending["id"]).state, "failed")
+
+    def test_download_rechecks_permission(self):
+        data = self.export().data
+        link = self.client.post(f"{self.URL}{data['id']}/download-link/").data
+        RolePermission.objects.filter(role__name="Scrubber", permission__code="bla.bank.download").delete()
+        res, _ = self.fetch(link["url"])
+        self.assertEqual(res.status_code, 403)
