@@ -248,6 +248,7 @@ CELERY_TASK_ROUTES = {
     "apps.scrub.tasks.clean_job": {"queue": "scrub"},
     "apps.scrub.tasks.check_shard": {"queue": "bla_api"},
     "apps.scrub.tasks.finish_job": {"queue": "scrub"},
+    "apps.bla.tasks.build_export": {"queue": "scrub"},
     "apps.scrub.tasks.*": {"queue": "maintenance"},
     "apps.bla.tasks.*": {"queue": "maintenance"},
 }
@@ -257,6 +258,7 @@ CELERY_BEAT_SCHEDULE = {
     "scrub-old-files": {"task": "apps.scrub.tasks.delete_old_files", "schedule": 3600.0},
     "bla-partitions": {"task": "apps.bla.tasks.maintain_partitions", "schedule": 3600.0},
     "bla-api-log-cleanup": {"task": "apps.bla.tasks.delete_old_api_calls", "schedule": 86400.0},
+    "bla-export-maintenance": {"task": "apps.bla.tasks.maintain_exports", "schedule": 600.0},
 }
 
 # --------------------------------------------------------------------------
@@ -285,6 +287,7 @@ BLA_MAX_RETRIES = env.int("BLA_MAX_RETRIES", default=3)
 BLA_CLEAN_DAYS = env.int("BLA_CLEAN_DAYS", default=7)
 BLA_CLEAN_CODES = env.list("BLA_CLEAN_CODES", default=["federal-dnc"])
 BLA_API_LOG_KEEP_DAYS = env.int("BLA_API_LOG_KEEP_DAYS", default=90)
+BLA_EXPORT_MAX_RUNNING_PER_USER = env.int("BLA_EXPORT_MAX_RUNNING_PER_USER", default=2)
 
 # --------------------------------------------------------------------------
 # Logging  (security events go to the "security" logger)
