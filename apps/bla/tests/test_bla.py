@@ -13,7 +13,7 @@ from django.utils import timezone
 from apps.bla import services
 from apps.bla.client import BlaApiError, BlaClient
 from apps.audit.models import AuditAction, AuditLog
-from apps.bla.models import COMPANY_SCOPE, BlaApiCall, BlaBankCounter, BlaBranchNumber, BlaDataBank, BlaExport
+from apps.bla.models import COMPANY_SCOPE, BlaApiCall, BlaBankCounter, BlaBranchNumber, BlaDataBank, BlaExport, BlaFlaggedNumber
 from apps.rbac.models import RolePermission
 from apps.bla.rules import classify
 from apps.bla.tasks import maintain_partitions
@@ -27,9 +27,27 @@ class RuleTests(SimpleTestCase):
         self.assertEqual(classify("1", set(), {"1": "federal-dnc"}), (1, "federal-dnc"))
         self.assertEqual(classify("1", set(), {"1": "Federal-DNC"}), (1, "Federal-DNC"))
         self.assertEqual(classify("1", set(), {"1": "litigator"}), (2, "litigator"))
-        self.assertEqual(classify("1", {"1"}, {}), (2, "suppressed"))
-        self.assertEqual(classify("1", {"1"}, {"1": "federal-dnc"}), (2, "federal-dnc"))
-        self.assertEqual(classify("1", set(), {"1": ["federal-dnc", "litigator"]}), (2, "litigator"))
+        # old project logic: the reason decides, the "supression" list does not
+        self.assertEqual(classify("1", {"1"}, {}), (1, None))  # empty reason -> good
+        self.assertEqual(classify("1", {"1"}, {"1": ""}), (1, None))
+        self.assertEqual(classify("1", {"1"}, {"1": "litigator"}), (2, "litigator"))
+        # several reasons in one text (real value seen: "florida-dnc,federal-dnc")
+        self.assertEqual(classify("1", {"1"}, {"1": "florida-dnc,federal-dnc"}), (2, "florida-dnc,federal-dnc"))
+        self.assertEqual(classify("1", set(), {"1": "federal-dnc, federal-dnc"}), (1, "federal-dnc, federal-dnc"))
+        self.assertEqual(classify("1", set(), {"1": ["federal-dnc", "litigator"]}), (2, "federal-dnc,litigator"))
+
+    def test_real_answer_federal_dnc_in_supression_list_is_clean(self):
+        """Live BLA answer (2026-12-04, 2012325005): EVERY matched number is in "supression",
+        also federal-dnc only ones. The reason decides -> clean (decision 1)."""
+        from apps.bla.client import BlaClient
+
+        answer = BlaClient._parse(json.dumps({
+            "status": "success", "numbers": 1, "count": 1, "phones": [],
+            "supression": ["2012325005"], "wireless": [],
+            "reasons": {"2012325005": "federal-dnc"},
+            "carrier": {"2012325005": {"country": "US", "type": "WIRELESS"}},
+        }), 200)
+        self.assertEqual(classify("2012325005", answer.suppressed, answer.reasons), (1, "federal-dnc"))
 
 
 def _resp(status=200, body=None, text=None, headers=None):
@@ -390,3 +408,55 @@ class ExportTests(ScrubTestCase):
         RolePermission.objects.filter(role__name="Scrubber", permission__code="bla.bank.download").delete()
         res, _ = self.fetch(link["url"])
         self.assertEqual(res.status_code, 403)
+
+
+class RepairCleanCodesTests(ScrubTestCase):
+    """repair_bla_clean_codes: numbers saved as bad only because of federal-dnc become good
+    everywhere (saved answers, Data Bank + counters, job rows + job counts)."""
+
+    def test_repair(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        self.bla.clean_reasons["5552220001"] = "federal-dnc"
+        self.bla.bad["5552220002"] = "litigator"
+        job = self.run_file_job(["5552220001", "5552220002"], user=self.emp)
+        self.assertEqual((job["clean_count"], job["flagged_count"]), (1, 1))
+
+        # Re-create the broken state the old rule produced for 5552220001
+        with connection.cursor() as cur:
+            cur.execute("DELETE FROM bla_cleannumber WHERE phone = 5552220001 RETURNING reason_id, country_id")
+            reason_id, country_id = cur.fetchone()
+            cur.execute("INSERT INTO bla_flaggednumber (phone, reason_id, country_id, is_wireless, checked_at) "
+                        "VALUES (5552220001, %s, %s, false, now())", [reason_id, country_id])
+            cur.execute("UPDATE bla_databank SET status = 2 WHERE phone = 5552220001")
+            cur.execute("UPDATE bla_branchnumber SET status = 2 WHERE phone = 5552220001")
+            cur.execute("UPDATE bla_bankcounter SET total = total + 1 WHERE status = 2 AND area_code = 555")
+            cur.execute("UPDATE bla_bankcounter SET total = total - 1 WHERE status = 1 AND area_code = 555")
+            cur.execute("UPDATE scrub_jobnumber SET bla_status = 2, final_status = 2 WHERE phone = 5552220001")
+            cur.execute("UPDATE scrub_scrubjob SET clean_count = 0, flagged_count = 2 WHERE id = %s", [job["id"]])
+
+        out = StringIO()
+        call_command("repair_bla_clean_codes", "--dry-run", stdout=out)
+        self.assertIn("DRY RUN", out.getvalue())
+        self.assertTrue(BlaDataBank.objects.filter(phone=5552220001, status=2).exists())  # nothing changed
+
+        call_command("repair_bla_clean_codes", stdout=StringIO())
+        self.assertFalse(BlaFlaggedNumber.objects.filter(phone=5552220001).exists())
+        with connection.cursor() as cur:
+            cur.execute("SELECT count(*) FROM bla_cleannumber WHERE phone = 5552220001")
+            self.assertEqual(cur.fetchone()[0], 1)
+        self.assertEqual(BlaDataBank.objects.get(phone=5552220001).status, 1)
+        self.assertEqual(BlaBranchNumber.objects.get(phone=5552220001).status, 1)
+        self.assertTrue(BlaFlaggedNumber.objects.filter(phone=5552220002).exists())  # real bad stays bad
+        self.as_user(self.emp)
+        self.assertEqual(self.client.get("/api/v1/bla/bank/summary/").data, {"total": 2, "clean": 1, "flagged": 1})
+        job = self.client.get(f"/api/v1/scrub/jobs/{job['id']}/").data
+        self.assertEqual((job["clean_count"], job["flagged_count"]), (1, 1))
+        _, rows = self.download(job["id"], "clean")
+        self.assertEqual([r[0] for r in rows[1:]], ["5552220001"])
+
+        out = StringIO()
+        call_command("repair_bla_clean_codes", stdout=out)  # safe to run again: nothing left
+        self.assertIn("saved answers        0", out.getvalue())
