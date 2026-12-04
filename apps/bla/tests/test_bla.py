@@ -17,7 +17,7 @@ from apps.bla.models import COMPANY_SCOPE, BlaApiCall, BlaBankCounter, BlaBranch
 from apps.rbac.models import RolePermission
 from apps.bla.rules import classify
 from apps.bla.tasks import maintain_partitions
-from apps.scrub.tests.helpers import ScrubTestCase
+from apps.scrub.tests.helpers import ScrubTestCase, csv_upload
 
 
 @override_settings(BLA_CLEAN_CODES=["federal-dnc"])
@@ -460,3 +460,97 @@ class RepairCleanCodesTests(ScrubTestCase):
         out = StringIO()
         call_command("repair_bla_clean_codes", stdout=out)  # safe to run again: nothing left
         self.assertIn("saved answers        0", out.getvalue())
+
+
+class ChunkingTests(ScrubTestCase):
+    """Big-call mode (like the old project): one API call per part, parts by file size.
+    Saved numbers are never re-sent; the database is still read and written in batches."""
+
+    def setUp(self):
+        super().setUp()
+        # the real sizes (the shared test setup uses tiny ones; this must come AFTER it)
+        sizes = override_settings(SCRUB_BATCH_SIZE=5000, SCRUB_PARTS_DEFAULT=2,
+                                  SCRUB_PARTS_TIERS=[(500_000, 3)])
+        sizes.enable()
+        self.addCleanup(sizes.disable)
+
+    def test_parts_by_file_size(self):
+        from apps.scrub.pipeline import parts_for
+
+        # up to 500,000 -> 2 parts (2 API calls), more than 500,000 -> 3
+        cases = {1: 1, 2: 2, 30_000: 2, 100_001: 2, 200_001: 2, 500_000: 2, 500_001: 3, 1_000_000: 3}
+        for valid, parts in cases.items():
+            with self.subTest(valid=valid):
+                self.assertEqual(parts_for(valid), parts)
+
+    def test_30k_file_10k_from_database_20k_from_api(self):
+        known = [f"{5550000000 + i}" for i in range(10_000)]
+        new = [f"{5560000000 + i}" for i in range(20_000)]
+        for p in known[:2_000] + new[:3_000]:
+            self.bla.bad[p] = "florida-dnc"  # some bad numbers on both sides
+
+        # 1. first file: the 10,000 "known" numbers are checked and saved
+        self.run_file_job(["phone", *known], user=self.emp)
+        self.bla.calls.clear()
+
+        # 2. second file: the same 10,000 + 20,000 new, mixed order
+        mixed = [x for pair in zip(new[:10_000], known) for x in pair] + new[10_000:]
+        sql = []  # every SQL statement of the second job (a hook: no 9,000-query limit)
+
+        def record(execute, query, params, many, context):
+            sql.append(query)
+            return execute(query, params, many, context)
+
+        with connection.execute_wrapper(record):
+            job = self.run_file_job(["phone", *mixed], user=self.emp)
+
+        sent = [p for call in self.bla.calls for p in call]
+        self.assertEqual(len(sent), 20_000)                     # only the new ones
+        self.assertEqual(set(sent), set(new))
+        self.assertFalse(set(sent) & set(known))                # NOT ONE saved number re-sent
+        self.assertEqual(len(self.bla.calls), 2)                # 30,000 numbers -> 2 parts -> 2 calls
+        self.assertEqual([len(c) for c in self.bla.calls], [10_000, 10_000])  # only NEW numbers, split equally
+
+        self.as_user(self.admin)
+        data = self.client.get(f"/api/v1/scrub/jobs/{job['id']}/").data
+        self.assertEqual((data["valid_count"], data["processed_count"]), (30_000, 30_000))
+        self.assertEqual((data["from_cache_count"], data["from_api_count"]), (10_000, 20_000))
+        self.assertEqual((data["flagged_count"], data["clean_count"]), (5_000, 25_000))
+
+        lookups = sum(1 for q in sql if "FROM bla_flaggednumber WHERE phone = ANY" in q)
+        job_updates = sum(1 for q in sql if q.startswith("UPDATE scrub_jobnumber"))
+        print(f"  30k test: API calls={len(self.bla.calls)} per call={[len(c) for c in self.bla.calls]} "
+              f"numbers sent={len(sent)} db lookups={lookups} bulk result writes={job_updates} total SQL={len(sql)}")
+        self.assertLessEqual(job_updates, 16)     # batches of 5,000: never one statement per number
+        self.assertLessEqual(lookups, 24)
+        self.assertLess(len(sql), 400)            # 30,000 numbers in a few hundred statements
+
+    def test_odd_count_still_two_equal_calls(self):
+        """20,001 numbers to send -> 10,001 + 10,000: never a 3rd small call (old project: 3)."""
+        self.run_file_job(["phone", *[f"{5580000000 + i}" for i in range(20_001)]], user=self.emp)
+        self.assertEqual(sorted(len(c) for c in self.bla.calls), [10_000, 10_001])
+
+    def test_everything_saved_means_no_api_call(self):
+        numbers = [f"{5590000000 + i}" for i in range(500)]
+        self.run_file_job(["phone", *numbers], user=self.emp)
+        self.bla.calls.clear()
+        job = self.run_file_job(["phone", *numbers], user=self.emp)
+        self.assertEqual(self.bla.calls, [])
+        self.assertEqual((job["status"], job["processed_count"]), ("completed", 500))
+
+    def test_crash_after_big_call_never_pays_twice(self):
+        from apps.scrub import pipeline
+
+        self.as_user(self.emp)
+        up = self.upload(csv_upload([f"{5570000000 + i}" for i in range(50)]))
+        job_id = self.client.post("/api/v1/scrub/jobs/", {"file": up.data["id"], "phone_column": 0,
+                                                          "features": ["bla"]}, format="json").data["id"]
+        parts = pipeline.clean_job(job_id)  # on_commit not run: we drive the steps by hand
+        low, high = parts[0][1], parts[0][2]
+        with mock.patch.object(pipeline, "_save_batch", side_effect=RuntimeError("worker died")):
+            with self.assertRaises(RuntimeError):
+                pipeline.check_shard(job_id, low, high)  # big call done + answers saved, then crash
+        paid = sum(len(c) for c in self.bla.calls)
+        self.assertGreater(paid, 0)
+        pipeline.check_shard(job_id, low, high)  # Celery retries the part
+        self.assertEqual(sum(len(c) for c in self.bla.calls), paid)  # nothing paid again

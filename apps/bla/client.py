@@ -52,7 +52,7 @@ class BlaClient:
         self.session = session or requests.Session()
         self.session.headers.update({"accept": "application/json", "content-type": "application/json"})
 
-    def bulk_lookup(self, phones: list[str]) -> BulkAnswer:
+    def bulk_lookup(self, phones: list[str], timeout: int | None = None) -> BulkAnswer:
         if not settings.BLA_API_KEY:
             raise BlaApiError("BLA_API_KEY is not set.")
         url = f"{settings.BLA_BULK_URL}{settings.BLA_API_KEY}"
@@ -60,7 +60,8 @@ class BlaClient:
         last_status = None
         for attempt in range(1, retries + 2):
             try:
-                resp = self.session.post(url, json={"phones": phones}, timeout=settings.BLA_TIMEOUT_SECONDS)
+                resp = self.session.post(url, json={"phones": phones},
+                                         timeout=timeout or settings.BLA_TIMEOUT_SECONDS)
             except requests.RequestException as exc:
                 error = redact(f"{type(exc).__name__}: {exc}")
                 if attempt > retries:

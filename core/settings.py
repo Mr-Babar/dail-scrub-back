@@ -311,7 +311,13 @@ SCRUB_MAX_FILE_MB = env.int("SCRUB_MAX_FILE_MB", default=100)
 SCRUB_MAX_XLSX_UNPACKED_MB = env.int("SCRUB_MAX_XLSX_UNPACKED_MB", default=1500)  # zip-bomb guard
 SCRUB_FILE_KEEP_DAYS = env.int("SCRUB_FILE_KEEP_DAYS", default=7)
 SCRUB_BATCH_SIZE = env.int("SCRUB_BATCH_SIZE", default=5000)  # numbers per check batch
-SCRUB_SHARDS = env.int("SCRUB_SHARDS", default=4)  # parallel check tasks per file job
+# Parts per file = big API calls per check (the old project used 2). By valid numbers:
+#   up to 500,000 -> 2, more than 500,000 -> 3    ("threshold:parts", more tiers can be added)
+SCRUB_PARTS_DEFAULT = env.int("SCRUB_PARTS_DEFAULT", default=2)
+SCRUB_PARTS_TIERS = [
+    tuple(int(x) for x in tier.split(":"))
+    for tier in env.list("SCRUB_PARTS_TIERS", default=["500000:3"])
+]
 SCRUB_STUCK_MINUTES = env.int("SCRUB_STUCK_MINUTES", default=15)
 SCRUB_DOWNLOAD_LINK_SECONDS = env.int("SCRUB_DOWNLOAD_LINK_SECONDS", default=60)
 
@@ -322,8 +328,11 @@ BLA_API_KEY = env("BLA_API_KEY", default="")
 BLA_BULK_URL = env(
     "BLA_BULK_URL", default="https://api.blacklistalliance.net/standard/api/v3/bulklookup/key/"
 )
-BLA_BATCH_SIZE = env.int("BLA_BATCH_SIZE", default=1000)  # numbers per API call
+BLA_BATCH_SIZE = env.int("BLA_BATCH_SIZE", default=1000)  # numbers per call when not in big-call mode
 BLA_TIMEOUT_SECONDS = env.int("BLA_TIMEOUT_SECONDS", default=30)
+# Big calls (files): exactly 1 call per part; its time limit grows with its size
+# (BLA_SECONDS_PER_1000 seconds per 1,000 numbers, at least BLA_TIMEOUT_SECONDS).
+BLA_SECONDS_PER_1000 = env.int("BLA_SECONDS_PER_1000", default=3)
 BLA_MAX_RETRIES = env.int("BLA_MAX_RETRIES", default=3)
 BLA_CLEAN_DAYS = env.int("BLA_CLEAN_DAYS", default=7)
 BLA_CLEAN_CODES = env.list("BLA_CLEAN_CODES", default=["federal-dnc"])

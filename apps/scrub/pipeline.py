@@ -80,12 +80,46 @@ def clean_job(job_id) -> list[tuple[int, int, int]]:
         )
         return []
 
-    shards = plan_shards(job, counts["valid"])
     rows = ScrubJob.objects.filter(pk=job_id, status=JobStatus.CLEANING).update(
-        status=JobStatus.PROCESSING, heartbeat_at=timezone.now(), shards_pending=len(shards),
-        **_count_fields(counts),
+        status=JobStatus.PROCESSING, heartbeat_at=timezone.now(), **_count_fields(counts),
     )
-    return shards if rows else []  # cancelled while cleaning -> nothing to check
+    if not rows:
+        return []  # cancelled while cleaning -> nothing to check
+
+    # 1. every number already saved (database first) is answered now, for the whole file
+    if not _answer_saved_numbers(job):
+        return []  # cancelled meanwhile
+    # 2. ONLY the numbers still to send are divided into equal parts (one API call per part)
+    shards = plan_shards(job, counts["valid"])
+    if not shards:
+        finish_job(job_id)  # everything came from the database: no API call at all
+        return []
+    ScrubJob.objects.filter(pk=job_id, status=JobStatus.PROCESSING).update(shards_pending=len(shards))
+    return shards
+
+
+def _answer_saved_numbers(job: ScrubJob) -> bool:
+    """Database first, for the whole file, in batches of 5,000: numbers saved for EVERY ticked
+    check get their result now, so the API parts contain only numbers that must be sent."""
+    features = [registry.FEATURES[c] for c in job.features]
+    checkers = {f.code: registry.checker_for(f.code) for f in features}
+    if not all(hasattr(c, "missing") for c in checkers.values()):
+        return True
+    ctx = registry.CheckContext(job_id=str(job.pk), branch_id=str(job.branch_id), user_id=str(job.created_by_id))
+    after = -1
+    while True:
+        if not _running(job.pk):
+            return False
+        phones = _next_batch(job, after, 9_999_999_999)
+        if not phones:
+            return True
+        waiting = set().union(*(set(c.missing(phones)) for c in checkers.values()))
+        done = [p for p in phones if p not in waiting]
+        if done:
+            outcomes = {code: c.check(done, ctx, fetched=set()) for code, c in checkers.items()}
+            _with_retry(lambda: _save_batch(job, features, done, outcomes))
+        ScrubJob.objects.filter(pk=job.pk).update(heartbeat_at=timezone.now())
+        after = phones[-1]
 
 
 def _count_fields(counts):
@@ -156,16 +190,40 @@ def _load_numbers(job: ScrubJob) -> dict:
     }
 
 
+def parts_for(valid: int) -> int:
+    """How many parts (= big API calls per check) a file gets, by its number of valid numbers:
+
+        up to 500,000 -> 2        more than 500,000 -> 3        (SCRUB_PARTS_TIERS in .env)
+    """
+    parts = settings.SCRUB_PARTS_DEFAULT
+    for threshold, count in sorted(settings.SCRUB_PARTS_TIERS):
+        if valid > threshold:
+            parts = count
+    return max(1, min(parts, valid))
+
+
 def plan_shards(job: ScrubJob, valid: int) -> list[tuple[int, int, int]]:
-    """Split the job's numbers into equal parts by phone value: [(shard, low, high), ...]."""
-    wanted = max(1, min(settings.SCRUB_SHARDS, math.ceil(valid / settings.SCRUB_BATCH_SIZE)))
+    """Divide the numbers STILL TO CHECK into equal parts: [(part, low, high), ...].
+
+    The number of parts comes from the file size (parts_for). The split is as equal as
+    possible even when it does not divide: 20,001 -> 10,001 + 10,000 (never an extra part).
+    """
+    with connection.cursor() as cur:
+        cur.execute(
+            f"SELECT count(*) FROM {JOB_NUMBER_TABLE} WHERE created_on = %s AND job_id = %s AND final_status = 0",
+            [job.created_on, job.pk],
+        )
+        remaining = cur.fetchone()[0]
+    if remaining == 0:
+        return []
+    wanted = min(parts_for(valid), remaining)
     if wanted == 1:
         return [(0, 0, 9_999_999_999)]
     fractions = [i / wanted for i in range(1, wanted)]
     with connection.cursor() as cur:
         cur.execute(
             f"SELECT percentile_disc(%s::float8[]) WITHIN GROUP (ORDER BY phone) "
-            f"FROM {JOB_NUMBER_TABLE} WHERE created_on = %s AND job_id = %s",
+            f"FROM {JOB_NUMBER_TABLE} WHERE created_on = %s AND job_id = %s AND final_status = 0",
             [fractions, job.created_on, job.pk],
         )
         cuts = sorted(set(cur.fetchone()[0] or []))
@@ -182,6 +240,10 @@ def check_shard(job_id, low: int, high: int) -> bool:
     features = [registry.FEATURES[c] for c in job.features]
     checkers = {f.code: registry.checker_for(f.code) for f in features}
     ctx = registry.CheckContext(job_id=str(job.pk), branch_id=str(job.branch_id), user_id=str(job.created_by_id))
+    if all(hasattr(c, "fetch") for c in checkers.values()):
+        if not _check_part_big_call(job, features, checkers, ctx, low, high):
+            return False
+        return _shard_done(job_id) == 0
     after = low - 1
 
     while True:
@@ -204,6 +266,72 @@ def check_shard(job_id, low: int, high: int) -> bool:
 
     left = _shard_done(job_id)
     return left == 0
+
+
+def _running(job_id) -> bool:
+    status = ScrubJob.objects.filter(pk=job_id).values_list("status", flat=True).first()
+    if status != JobStatus.PROCESSING:  # cancelled or failed: stop cleanly
+        log.info("part stopped job=%s status=%s", job_id, status)
+        return False
+    return True
+
+
+def _next_batch(job, after: int, high: int) -> list[int]:
+    with connection.cursor() as cur:
+        cur.execute(
+            f"SELECT phone FROM {JOB_NUMBER_TABLE} WHERE created_on = %s AND job_id = %s "
+            "AND phone > %s AND phone <= %s AND final_status = 0 ORDER BY phone LIMIT %s",
+            [job.created_on, job.pk, after, high, settings.SCRUB_BATCH_SIZE],
+        )
+        return [r[0] for r in cur.fetchall()]
+
+
+def _check_part_big_call(job, features, checkers, ctx, low: int, high: int) -> bool:
+    """One part of a file, the old project's way (one big API call per check), done safely:
+
+      A. walk the part in batches of 5,000: numbers saved for EVERY check are finished now
+         (database answers); the others are collected
+      B. ONE big API call per check with only that check's missing numbers
+         -> answers saved immediately (a crash after this never pays twice)
+      C. write the collected numbers in batches of 5,000 (answers come from the database now)
+
+    Returns False when the job was cancelled / failed meanwhile.
+    """
+    pending: list[int] = []
+    missing = {code: [] for code in checkers}
+    after = low - 1
+    while True:  # A
+        if not _running(job.pk):
+            return False
+        phones = _next_batch(job, after, high)
+        if not phones:
+            break
+        not_saved = {code: set(c.missing(phones)) for code, c in checkers.items()}
+        waiting = set().union(*not_saved.values())
+        done = [p for p in phones if p not in waiting]
+        if done:
+            outcomes = {code: c.check(done, ctx, fetched=set()) for code, c in checkers.items()}
+            _with_retry(lambda: _save_batch(job, features, done, outcomes))
+        for code, numbers in not_saved.items():
+            missing[code].extend(p for p in phones if p in numbers)
+        pending.extend(p for p in phones if p in waiting)
+        after = phones[-1]
+
+    fetched = {}
+    for code, checker in checkers.items():  # B
+        if not _running(job.pk):
+            return False
+        ScrubJob.objects.filter(pk=job.pk).update(heartbeat_at=timezone.now())
+        fetched[code] = checker.fetch(missing[code], ctx)
+        ScrubJob.objects.filter(pk=job.pk).update(heartbeat_at=timezone.now())
+
+    for start in range(0, len(pending), settings.SCRUB_BATCH_SIZE):  # C
+        if not _running(job.pk):
+            return False
+        chunk = pending[start:start + settings.SCRUB_BATCH_SIZE]
+        outcomes = {code: c.check(chunk, ctx, fetched=fetched[code]) for code, c in checkers.items()}
+        _with_retry(lambda: _save_batch(job, features, chunk, outcomes))
+    return True
 
 
 def _save_batch(job, features, phones, outcomes) -> None:

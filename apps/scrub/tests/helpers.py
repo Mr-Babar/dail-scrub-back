@@ -34,7 +34,7 @@ class FakeBlaClient:
     def numbers_sent(self) -> int:
         return sum(len(c) for c in self.calls)
 
-    def bulk_lookup(self, phones):
+    def bulk_lookup(self, phones, timeout=None):
         self.calls.append(list(phones))
         if self.fail:
             raise BlaApiError("HTTP 503: down", http_status=503, attempts=4)
@@ -74,7 +74,7 @@ class ScrubTestCase(APITestCase):
         self.addCleanup(shutil.rmtree, self.storage, ignore_errors=True)
         settings_override = override_settings(
             SCRUB_STORAGE_ROOT=self.storage, BLA_API_KEY="test-secret-key", SCRUB_BATCH_SIZE=3,
-            BLA_BATCH_SIZE=2, SCRUB_SHARDS=2,
+            BLA_BATCH_SIZE=2, SCRUB_PARTS_DEFAULT=2,
             # Celery reads Django settings live: tasks run immediately, errors are raised.
             CELERY_TASK_ALWAYS_EAGER=True, CELERY_TASK_EAGER_PROPAGATES=True,
         )

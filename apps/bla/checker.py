@@ -11,10 +11,11 @@ engine's batch transaction, together with the job rows and counters.
 """
 import datetime as dt
 import logging
+import math
 import time
 
 from django.conf import settings
-from django.db import connection
+from django.db import connection, transaction
 from django.utils import timezone
 
 from apps.common.partitions import ensure_day_partition
@@ -55,19 +56,29 @@ def lookup_saved(phones: list[int]) -> dict[int, tuple]:
     return found
 
 
+def big_call_timeout(numbers: int) -> int:
+    """A call with 50,000 numbers needs more time than one with 1,000."""
+    return max(settings.BLA_TIMEOUT_SECONDS, math.ceil(numbers / 1000) * settings.BLA_SECONDS_PER_1000)
+
+
 class BlaChecker:
     def __init__(self, client: BlaClient | None = None):
         self.client = client or BlaClient()
 
     # ------------------------------------------------------------------ engine API
-    def check(self, phones: list[int], ctx) -> CheckOutcome:
+    def check(self, phones: list[int], ctx, fetched: set[int] | None = None) -> CheckOutcome:
+        """Answers for `phones`: saved answers first, the API for the rest.
+
+        `fetched` (big-call mode): the API was ALREADY called by `fetch()` for this part and
+        its answers are saved - so no API call here. Numbers in `fetched` count as "from API".
+        """
         saved = lookup_saved(phones)
         missing = [p for p in phones if p not in saved]
         fresh: dict[int, tuple] = {}
         failed: set[int] = set()
         kind = ApiCallKind.SINGLE if len(phones) == 1 else ApiCallKind.BULK
         size = settings.BLA_BATCH_SIZE
-        for start in range(0, len(missing), size):
+        for start in range(0, len(missing) if fetched is None else 0, size):
             chunk = missing[start:start + size]
             answer = self._call(chunk, ctx, kind)
             if answer is None:
@@ -79,7 +90,8 @@ class BlaChecker:
         for p in phones:
             if p in saved:
                 s, reason_id, country_id, _w = saved[p]
-                results[p] = PhoneResult(CheckStatus(s), (reason_id, country_id), from_cache=True)
+                from_cache = fetched is None or p not in fetched
+                results[p] = PhoneResult(CheckStatus(s), (reason_id, country_id), from_cache=from_cache)
             elif p in fresh:
                 s, reason_id, country_id, _w = fresh[p]
                 results[p] = PhoneResult(CheckStatus(s), (reason_id, country_id), from_cache=False)
@@ -98,6 +110,32 @@ class BlaChecker:
 
         return CheckOutcome(results=results, _save=save)
 
+    # ------------------------------------------------------------------ big-call mode (files)
+    def missing(self, phones: list[int]) -> list[int]:
+        """Numbers with NO saved answer (database first): only these go to the API."""
+        saved = lookup_saved(phones)
+        return [p for p in phones if p not in saved]
+
+    def fetch(self, phones: list[int], ctx) -> set[int]:
+        """EXACTLY ONE API call with all these numbers (like the old project), whatever the size.
+        Answers are SAVED IMMEDIATELY in their own transaction, so if the worker stops after
+        this, the numbers are never paid for again.
+        Returns the numbers that got an answer (the others become "error")."""
+        if not phones:
+            return set()
+        fresh: dict[int, tuple] = {}
+        answer = self._call(phones, ctx, ApiCallKind.BULK, timeout=big_call_timeout(len(phones)))
+        if answer is not None:
+            fresh.update(self._read(phones, answer))
+        if fresh:
+            ensure_day_partition(CLEAN_TABLE, timezone.localdate())
+            now = timezone.now()
+            items = list(fresh.items())
+            for start in range(0, len(items), settings.SCRUB_BATCH_SIZE):  # saved in batches
+                with transaction.atomic():
+                    self._save_answers(dict(items[start:start + settings.SCRUB_BATCH_SIZE]), now)
+        return set(fresh)
+
     def describe(self, details: tuple) -> dict:
         reason_id, country_id = details
         return {"reason": codes.code_for("reason", reason_id), "country": codes.code_for("country", country_id)}
@@ -111,10 +149,10 @@ class BlaChecker:
         return [label, codes.code_for("reason", reason_id), codes.code_for("country", country_id)]
 
     # ------------------------------------------------------------------ internals
-    def _call(self, chunk, ctx, kind):
+    def _call(self, chunk, ctx, kind, timeout=None):
         started = time.monotonic()
         try:
-            answer = self.client.bulk_lookup([format_phone(p) for p in chunk])
+            answer = self.client.bulk_lookup([format_phone(p) for p in chunk], timeout=timeout)
         except BlaApiError as exc:
             self._log_call(ctx, kind, chunk, started, success=False, status=exc.http_status,
                            attempts=exc.attempts, error=str(exc))
