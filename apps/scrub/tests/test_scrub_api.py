@@ -21,7 +21,7 @@ LINES = [
     "Bad,555-ABC-0000",         # row 6 invalid
     "Short,55522",              # row 7 invalid
     "Fed,5552220003",           # row 8 federal-dnc -> clean
-    "Sup,5552220004",           # row 9 suppressed -> flagged
+    "Sup,5552220004",           # row 9 florida-dnc -> flagged
 ]
 
 
@@ -30,7 +30,9 @@ class FileJobTests(ScrubTestCase):
         super().setUp()
         self.bla.bad["5552220002"] = "prelitigation1"
         self.bla.clean_reasons["5552220003"] = "federal-dnc"
-        self.bla.suppressed.add("5552220004")
+        self.bla.bad["5552220004"] = "florida-dnc"
+        # like the real API: EVERY matched number is in the "supression" list (it must not decide)
+        self.bla.suppressed.update({"5552220002", "5552220003", "5552220004"})
 
     def test_full_job_counts_and_results(self):
         job = self.run_file_job(LINES, column=1, user=self.emp)
@@ -53,7 +55,7 @@ class FileJobTests(ScrubTestCase):
         self.assertEqual(rows[0], ["phone", "final_status", "bla_status", "bla_reason", "bla_country"])
         self.assertEqual(rows[1:], [
             ["5552220002", "flagged", "flagged", "prelitigation1", "US"],
-            ["5552220004", "flagged", "flagged", "suppressed", "US"],
+            ["5552220004", "flagged", "flagged", "florida-dnc", "US"],
         ])
         _, rows = self.download(job["id"], "clean")
         self.assertEqual([r[0] for r in rows[1:]], ["5552220001", "5552220003"])
