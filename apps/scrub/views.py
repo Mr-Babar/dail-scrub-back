@@ -76,6 +76,7 @@ class SingleCheckView(APIView):
         out = services.run_single(
             actor=request.user, raw_phone=body.validated_data["phone"],
             features=body.validated_data["features"], branch_id=body.validated_data.get("branch"),
+            contact_name=body.validated_data.get("contact_name", ""),
         )
         job = ScrubJob.objects.select_related("branch", "created_by", "file").get(pk=out["job"].pk)
         context = {"request": request}

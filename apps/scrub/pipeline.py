@@ -11,7 +11,6 @@ File job pipeline (plan 03, section 6). Runs inside Celery tasks (see tasks.py).
 Every step can safely run again after a crash (rows already done are skipped).
 """
 import logging
-import math
 import time
 
 from django.conf import settings
@@ -364,13 +363,16 @@ def _save_batch(job, features, phones, outcomes) -> None:
             types.append("boolean")
     columns.append("final_status")
     types.append("smallint")
-    cache_column = next((f.from_cache_column for f in features if f.from_cache_column), None)
+    # "from database" only when EVERY paid check of the row came from the database (BLA + TCPA:
+    # one paid call makes the number "from API"); NULL (error) when unknown.
+    cache_columns = [f.from_cache_column for f in features if f.from_cache_column]
+    from_cache = " AND ".join(f"t.{c}" for c in cache_columns) or "NULL"
 
     arrays = [list(col) for col in zip(*rows)]
     unnest = ", ".join(f"%s::{t}[]" for t in ["bigint", *types])
     names = ", ".join(["phone", *columns])
     sets = ", ".join(f"{c} = v.{c}" for c in columns)
-    returning = f"t.final_status, t.{cache_column}" if cache_column else "t.final_status, NULL"
+    returning = f"t.final_status, ({from_cache})"
 
     with transaction.atomic():
         for outcome in outcomes.values():

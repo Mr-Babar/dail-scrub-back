@@ -52,7 +52,7 @@ class JobStatus(models.TextChoices):
 
 
 RUNNING_STATUSES = (JobStatus.PENDING, JobStatus.CLEANING, JobStatus.PROCESSING)
-FEATURE_CODES = ("bla", "suppression", "voip")
+FEATURE_CODES = ("bla", "tcpa", "tcpa_blacklist", "suppression", "voip")
 
 
 class ScrubFile(BranchScopedModel):
@@ -94,6 +94,8 @@ class ScrubJob(BranchScopedModel):
     status = models.CharField(max_length=10, choices=JobStatus.choices, default=JobStatus.PENDING)
     # Partition key of this job's rows in the big tables (= job day).
     created_on = models.DateField()
+    # Single search only: the name typed with the number ("search by name and number").
+    contact_name = models.CharField(max_length=150, blank=True, default="")
 
     total_rows = models.PositiveBigIntegerField(default=0)
     empty_count = models.PositiveBigIntegerField(default=0)
@@ -166,6 +168,11 @@ class ScrubJobNumber(models.Model):
     bla_from_cache = models.BooleanField(null=True)
     suppression_status = models.SmallIntegerField(choices=CheckStatus.choices, default=CheckStatus.NOT_RUN)
     voip_status = models.SmallIntegerField(choices=CheckStatus.choices, default=CheckStatus.NOT_RUN)
+    # TCPA (plan 04) - columns added by apps/tcpa migration 0003
+    tcpa_status = models.SmallIntegerField(choices=CheckStatus.choices, default=CheckStatus.NOT_RUN)
+    tcpa_reason_id = models.SmallIntegerField(null=True)
+    tcpa_from_cache = models.BooleanField(null=True)
+    tcpab_status = models.SmallIntegerField(choices=CheckStatus.choices, default=CheckStatus.NOT_RUN)
     final_status = models.SmallIntegerField(choices=FinalStatus.choices, default=FinalStatus.PENDING)
 
     class Meta:

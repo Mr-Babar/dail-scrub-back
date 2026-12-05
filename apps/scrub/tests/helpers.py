@@ -1,7 +1,8 @@
-"""Shared test setup: fake BLA API (no paid calls ever), eager Celery, temp file storage."""
+"""Shared test setup: fake BLA + TCPA APIs (no paid calls ever), eager Celery, temp file storage."""
 import io
 import shutil
 import tempfile
+from unittest import mock
 
 from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -15,8 +16,12 @@ from apps.bla.checker import BlaChecker
 from apps.bla.client import BlaApiError, BulkAnswer
 from apps.common import partitions
 from apps.scrub import registry
+from apps.tcpa import codes as tcpa_codes
+from apps.tcpa.checker import TcpaChecker
+from apps.tcpa.client import Answer, TcpaApiError, parse
 
 BH, EMP = Position.BRANCH_HEAD, Position.EMPLOYEE
+_META = {"http_status": 200, "attempts": 1, "server": "main"}
 
 
 class FakeBlaClient:
@@ -48,6 +53,75 @@ class FakeBlaClient:
         )
 
 
+class FakeTcpaClient:
+    """Answers like the real TCPA Litigator API: the REAL answer shapes (checked 2026-12-05) go
+    through the REAL parser. `codes` = {phone: status_array}; `extra` = more fields per phone.
+
+    Queued jobs: `pending_polls` "in_queue" answers come before the result; `on_poll(key)` runs
+    at every poll (tests use it to send the webhook or cancel the job while a part waits)."""
+
+    def __init__(self):
+        self.codes: dict[str, list[str]] = {}
+        self.extra: dict[str, dict] = {}
+        self.calls: list[tuple[str, list[str]]] = []  # (kind, phones) of every PAID request
+        self.names: list[str] = []
+        self.jobs: dict[str, list[str]] = {}
+        self.polls: list[str] = []
+        self.pending_polls = 0
+        self.on_poll = None
+        self.fail = False
+
+    @property
+    def numbers_sent(self) -> int:
+        return sum(len(phones) for _, phones in self.calls)
+
+    def _item(self, phone):
+        codes = self.codes.get(phone, [])
+        item = {"phone_number": phone, "clean": 0 if codes else 1, "is_bad_number": bool(codes)}
+        if codes:
+            item.update(status_array=list(codes), status=" | ".join(c.upper() for c in codes))
+        item.update(self.extra.get(phone, {}))
+        return item
+
+    def _answer(self, phones, single=False):
+        items = [self._item(p) for p in phones]
+        body = {
+            "results": items[0] if single else items,
+            "match": {i["phone_number"]: {"status": i["status"]} for i in items if "status" in i},
+            "clean": {i["phone_number"]: {"phone_number": i["phone_number"]} for i in items if i["clean"] == 1},
+        }
+        return Answer(parse(body), **_META)
+
+    def _paid(self, kind, phones):
+        self.calls.append((kind, list(phones)))
+        if self.fail:
+            raise TcpaApiError("HTTP 503", http_status=503, attempts=4)
+
+    def single(self, phone, contact_name="", sub_user=""):
+        self._paid("single", [phone])
+        self.names.append(contact_name)
+        return self._answer([phone], single=True)
+
+    def small_list(self, phones, sub_user=""):
+        self._paid("small_list", phones)
+        return self._answer(phones)
+
+    def submit(self, phones, sub_user=""):
+        self._paid("submit", phones)
+        key = f"job{len(self.jobs) + 1:04d}"
+        self.jobs[key] = list(phones)
+        return key, dict(_META)
+
+    def result(self, job_key, numbers=0):
+        self.polls.append(job_key)
+        if self.on_poll is not None:
+            self.on_poll(job_key)
+        if self.pending_polls > 0:
+            self.pending_polls -= 1
+            return None, dict(_META)
+        return self._answer(self.jobs[job_key]), dict(_META)
+
+
 def csv_upload(lines, name="numbers.csv"):
     return SimpleUploadedFile(name, ("\n".join(lines) + "\n").encode("utf-8"), content_type="text/csv")
 
@@ -69,20 +143,28 @@ class ScrubTestCase(APITestCase):
     def setUp(self):
         cache.clear()
         codes.forget()
+        tcpa_codes.forget()
         partitions.forget_known_partitions()
         self.storage = tempfile.mkdtemp(prefix="scrub-test-")
         self.addCleanup(shutil.rmtree, self.storage, ignore_errors=True)
         settings_override = override_settings(
             SCRUB_STORAGE_ROOT=self.storage, BLA_API_KEY="test-secret-key", SCRUB_BATCH_SIZE=3,
             BLA_BATCH_SIZE=2, SCRUB_PARTS_DEFAULT=2,
+            TCPA_USERNAME="tcpa-test-user", TCPA_PASSWORD="tcpa-test-pass", TCPA_SMALL_LIST_MAX=4,
+            TCPA_WEBHOOK_SECRET="", TCPA_POLL_SECONDS=0, TCPA_POLL_SECONDS_WITH_WEBHOOK=0,
             # Celery reads Django settings live: tasks run immediately, errors are raised.
             CELERY_TASK_ALWAYS_EAGER=True, CELERY_TASK_EAGER_PROPAGATES=True,
         )
         settings_override.enable()
         self.addCleanup(settings_override.disable)
+        no_wait = mock.patch("apps.tcpa.checker._TICK_SECONDS", 0)  # a waiting part never sleeps
+        no_wait.start()
+        self.addCleanup(no_wait.stop)
 
         self.bla = FakeBlaClient()
         registry._instances["bla"] = BlaChecker(client=self.bla)
+        self.tcpa = FakeTcpaClient()
+        registry._instances["tcpa"] = TcpaChecker(client=self.tcpa)
         self.addCleanup(registry._instances.clear)
 
         self.lahore = make_branch("Lahore")

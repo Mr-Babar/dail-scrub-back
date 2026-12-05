@@ -162,7 +162,7 @@ def _enqueue(job_id) -> None:
 
 
 # ======================================================================= single number
-def run_single(*, actor, raw_phone, features, branch_id=None) -> dict:
+def run_single(*, actor, raw_phone, features, branch_id=None, contact_name="") -> dict:
     """Check one number now. Must run WITHOUT an open transaction (it may call a paid API)."""
     feats = check_features(actor, features)
     branch = resolve_branch(actor, branch_id)
@@ -171,6 +171,7 @@ def run_single(*, actor, raw_phone, features, branch_id=None) -> dict:
         reason = "empty" if cleaned.empty else cleaned.reason.label
         raise InvalidPhone(reason)
     phone = cleaned.phone
+    contact_name = " ".join(str(contact_name or "").split())[:150]  # trimmed, single spaces
 
     today = timezone.localdate()
     now = timezone.now()
@@ -179,7 +180,7 @@ def run_single(*, actor, raw_phone, features, branch_id=None) -> dict:
         job = ScrubJob.objects.create(
             branch=branch, created_by=actor, type=JobType.SINGLE, features=[f.code for f in feats],
             status=JobStatus.PROCESSING, created_on=today, started_at=now, heartbeat_at=now,
-            total_rows=1, valid_count=1,
+            total_rows=1, valid_count=1, contact_name=contact_name,
         )
         with connection.cursor() as cur:
             cur.execute(
@@ -188,7 +189,9 @@ def run_single(*, actor, raw_phone, features, branch_id=None) -> dict:
                 [today, job.pk, phone],
             )
 
-    ctx = registry.CheckContext(job_id=str(job.pk), branch_id=str(branch.pk), user_id=str(actor.pk))
+    ctx = registry.CheckContext(
+        job_id=str(job.pk), branch_id=str(branch.pk), user_id=str(actor.pk), contact_name=contact_name
+    )
     try:
         outcomes = {f.code: registry.checker_for(f.code).check([phone], ctx) for f in feats}
         pipeline._with_retry(lambda: pipeline._save_batch(job, feats, [phone], outcomes))
@@ -233,6 +236,7 @@ def describe_numbers(job: ScrubJob, phones: list[int], *, user) -> dict[int, dic
             checks[f.code] = info
         out[values["phone"]] = {
             "phone": f"{values['phone']:010d}",
+            "contact_name": job.contact_name,
             "final_status": FinalStatus(values["final_status"]).label,
             "checks": checks,
         }

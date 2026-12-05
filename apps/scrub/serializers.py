@@ -42,7 +42,7 @@ class ScrubJobSerializer(serializers.ModelSerializer):
     class Meta:
         model = ScrubJob
         fields = [
-            "id", "type", "status", "features", "branch", "created_by", "file", "phone_column",
+            "id", "type", "status", "features", "branch", "created_by", "file", "phone_column", "contact_name",
             "phone_column_name", "total_rows", "empty_count", "invalid_count", "duplicate_count",
             "valid_count", "processed_count", "clean_count", "flagged_count", "error_count",
             *COST_FIELDS, "progress", "error_message", "results_available", "can_cancel",
@@ -97,6 +97,7 @@ class StartJobSerializer(serializers.Serializer):
 
 class SingleSerializer(serializers.Serializer):
     phone = serializers.CharField(max_length=64, trim_whitespace=True, allow_blank=True)
+    contact_name = serializers.CharField(max_length=150, required=False, allow_blank=True, trim_whitespace=True)
     features = serializers.ListField(child=serializers.CharField(max_length=20), max_length=5)
     branch = serializers.UUIDField(required=False, allow_null=True)
 

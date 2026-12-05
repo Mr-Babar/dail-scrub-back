@@ -41,6 +41,19 @@ FEATURES: dict[str, FeatureDef] = {
         detail_columns=("bla_reason_id", "bla_country_id"),
         from_cache_column="bla_from_cache",
     ),
+    "tcpa": FeatureDef(
+        code="tcpa",
+        permission="scrub.tcpa",
+        label="TCPA Litigator",
+        checker_path="apps.tcpa.checker.TcpaChecker",
+        status_column="tcpa_status",
+        detail_columns=("tcpa_reason_id",),
+        from_cache_column="tcpa_from_cache",
+    ),
+    "tcpa_blacklist": FeatureDef(
+        code="tcpa_blacklist", permission="scrub.tcpa_blacklist", label="TCPA Blacklist",
+        checker_path=None, status_column="tcpab_status",  # waiting for a new API key (plan 04)
+    ),
     "suppression": FeatureDef(
         code="suppression", permission="scrub.suppression", label="Suppression Check",
         checker_path=None, status_column="suppression_status",
@@ -64,6 +77,7 @@ class CheckContext:
     job_id: str
     branch_id: str
     user_id: str
+    contact_name: str = ""  # single search only: "search by name and number" (TCPA)
 
 
 @dataclass
