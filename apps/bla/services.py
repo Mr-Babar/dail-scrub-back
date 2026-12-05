@@ -13,11 +13,7 @@ from django.db import connection
 from django.utils import timezone
 from rest_framework.exceptions import NotFound, ValidationError
 
-from apps.audit import services as audit
-from apps.audit.models import AuditAction
 from apps.branches.models import Branch
-from apps.rbac import services as rbac
-from apps.scrub import downloads
 from apps.scrub.phone import MAX_PHONE, area_range, prefix_range
 
 from . import codes
