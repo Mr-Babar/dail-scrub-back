@@ -97,6 +97,10 @@ CATALOG: tuple[PermissionDef, ...] = (
     # ---- scrub features (plan 02). Never default: a new user starts with no features.
     _p("scrub.bla", "BLA Scrub", "Check numbers against the Blacklist Alliance.",
        Category.FEATURE, feature=True, allowed=[BH, EMP]),
+    _p("scrub.tcpa", "TCPA Litigator", "Check numbers against the TCPA Litigator List (search by number, "
+       "or by name and number).", Category.FEATURE, feature=True, allowed=[BH, EMP]),
+    _p("scrub.tcpa_blacklist", "TCPA Blacklist", "Check numbers against the TCPA Blacklist.",
+       Category.FEATURE, feature=True, allowed=[BH, EMP]),
     _p("scrub.suppression", "Suppression Check", "Check numbers against the client's DNC list.",
        Category.FEATURE, feature=True, allowed=[BH, EMP]),
     _p("scrub.voip", "VoIP Check", "Check whether numbers are VoIP lines.",
@@ -117,8 +121,8 @@ CATALOG: tuple[PermissionDef, ...] = (
        Category.BLA, default=[BH], allowed=[BH, EMP]),
     _p("bla.bank.download", "Download Data Bank", "Download the BLA Data Bank as a CSV file.",
        Category.BLA, allowed=[BH, EMP]),
-    _p("bla.usage.view", "See API cost numbers",
-       "See \"from database vs from API\" counts on jobs and the BLA API usage page.",
+    _p("bla.usage.view", "See API usage and cost",
+       "See \"from database vs from API\" counts on jobs and the API usage page (BLA and TCPA).",
        Category.BLA, allowed=[BH]),
 )
 

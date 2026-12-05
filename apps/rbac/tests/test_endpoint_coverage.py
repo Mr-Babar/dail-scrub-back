@@ -55,5 +55,5 @@ class EndpointCoverageTests(SimpleTestCase):
         # PublicConfigView: the company name for the login page (display-only, no secrets).
         self.assertEqual(
             public, {"HealthView", "LoginView", "RefreshView", "LogoutView", "DownloadView", "PublicConfigView",
-                     "LogoView", "FaviconView"}
+                     "LogoView", "FaviconView", "TcpaWebhookView"}
         )
