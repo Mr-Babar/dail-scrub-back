@@ -13,6 +13,7 @@ api_v1 = [
     path("", include("apps.audit.urls")),
     path("", include("apps.scrub.urls")),
     path("", include("apps.bla.urls")),
+    path("", include("apps.tcpa.urls")),
 ]
 
 urlpatterns = [

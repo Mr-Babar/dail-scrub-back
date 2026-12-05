@@ -49,6 +49,7 @@ INSTALLED_APPS = [
     "apps.rbac",
     "apps.scrub",
     "apps.bla",
+    "apps.tcpa",
     "apps.company",
 ]
 
@@ -168,6 +169,7 @@ REST_FRAMEWORK = {
         "scrub_single": env("THROTTLE_SCRUB_SINGLE", default="30/min"),
         "scrub_upload": env("THROTTLE_SCRUB_UPLOAD", default="30/hour"),
         "scrub_download": env("THROTTLE_SCRUB_DOWNLOAD", default="60/min"),
+        "tcpa_webhook": env("THROTTLE_TCPA_WEBHOOK", default="120/min"),
     },
     "EXCEPTION_HANDLER": "apps.common.exceptions.api_exception_handler",
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
@@ -253,6 +255,7 @@ CELERY_TASK_ROUTES = {
     "apps.bla.tasks.build_export": {"queue": "scrub"},
     "apps.scrub.tasks.*": {"queue": "maintenance"},
     "apps.bla.tasks.*": {"queue": "maintenance"},
+    "apps.tcpa.tasks.*": {"queue": "maintenance"},
 }
 CELERY_BEAT_SCHEDULE = {
     "scrub-stuck-jobs": {"task": "apps.scrub.tasks.fail_stuck_jobs", "schedule": 300.0},
@@ -261,6 +264,8 @@ CELERY_BEAT_SCHEDULE = {
     "bla-partitions": {"task": "apps.bla.tasks.maintain_partitions", "schedule": 3600.0},
     "bla-api-log-cleanup": {"task": "apps.bla.tasks.delete_old_api_calls", "schedule": 86400.0},
     "bla-export-maintenance": {"task": "apps.bla.tasks.maintain_exports", "schedule": 600.0},
+    "tcpa-partitions": {"task": "apps.tcpa.tasks.maintain_partitions", "schedule": 3600.0},
+    "tcpa-cleanup": {"task": "apps.tcpa.tasks.cleanup", "schedule": 86400.0},
 }
 
 # --------------------------------------------------------------------------
@@ -338,6 +343,27 @@ BLA_CLEAN_DAYS = env.int("BLA_CLEAN_DAYS", default=7)
 BLA_CLEAN_CODES = env.list("BLA_CLEAN_CODES", default=["federal-dnc"])
 BLA_API_LOG_KEEP_DAYS = env.int("BLA_API_LOG_KEEP_DAYS", default=90)
 BLA_EXPORT_MAX_RUNNING_PER_USER = env.int("BLA_EXPORT_MAX_RUNNING_PER_USER", default=2)
+
+# --------------------------------------------------------------------------
+# TCPA Litigator List (plan 04). Username / password are secrets: only from .env, never logged.
+# --------------------------------------------------------------------------
+TCPA_URL = env("TCPA_URL", default="https://api.tcpalitigatorlist.com")
+TCPA_BACKUP_URL = env("TCPA_BACKUP_URL", default="https://api101.tcpalitigatorlist.com")  # emergencies only
+TCPA_USERNAME = env("TCPA_USERNAME", default="")
+TCPA_PASSWORD = env("TCPA_PASSWORD", default="")
+TCPA_TYPE = env("TCPA_TYPE", default="all")  # tcpa + dnc_complainers + federal DNC + state DNC
+TCPA_CLEAN_CODES = env.list("TCPA_CLEAN_CODES", default=["federal_dnc"])
+TCPA_CLEAN_DAYS = env.int("TCPA_CLEAN_DAYS", default=7)
+TCPA_SMALL_LIST_MAX = env.int("TCPA_SMALL_LIST_MAX", default=3000)  # above: TCPA queued job
+TCPA_TIMEOUT_SECONDS = env.int("TCPA_TIMEOUT_SECONDS", default=30)
+TCPA_SECONDS_PER_1000 = env.int("TCPA_SECONDS_PER_1000", default=3)
+TCPA_MAX_RETRIES = env.int("TCPA_MAX_RETRIES", default=3)
+# Queued jobs: the webhook says "ready"; polling is the safety net (slower when a webhook is set up).
+TCPA_WEBHOOK_SECRET = env("TCPA_WEBHOOK_SECRET", default="")
+TCPA_POLL_SECONDS = env.int("TCPA_POLL_SECONDS", default=10)
+TCPA_POLL_SECONDS_WITH_WEBHOOK = env.int("TCPA_POLL_SECONDS_WITH_WEBHOOK", default=60)
+TCPA_JOB_MAX_WAIT_MINUTES = env.int("TCPA_JOB_MAX_WAIT_MINUTES", default=30)
+TCPA_API_LOG_KEEP_DAYS = env.int("TCPA_API_LOG_KEEP_DAYS", default=90)
 
 # --------------------------------------------------------------------------
 # Logging  (security events go to the "security" logger)
